@@ -1,30 +1,273 @@
+/* ========== Zen Workspaces ========== */
+
+/* --- strip --- */
 .zen-ws-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+}
+.zen-ws-strip.mod-vertical {
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  margin: 6px 0;
+  padding: 8px 0 4px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.zen-ws-strip.mod-vertical::-webkit-scrollbar { display: none; }
+.zen-ws-strip.mod-horizontal {
+  flex: 0 0 auto;
+  justify-content: center;
+  padding: 6px 8px;
+  border-top: 1px solid var(--background-modifier-border);
+  overflow-x: auto;
+}
+
+/* --- workspace button --- */
+.zen-ws-btn {
+  --ws-color: var(--text-muted);
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 6px 8px;
-  border-top: 1px solid var(--background-modifier-border);
-  overflow-x: auto;
-  user-select: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: color 90ms ease, background-color 90ms ease, transform 90ms ease;
 }
-.zen-ws-btn {
+.zen-ws-btn.has-color { color: color-mix(in srgb, var(--ws-color) 70%, var(--text-faint)); }
+.zen-ws-btn .zen-ws-btn-icon { display: flex; align-items: center; justify-content: center; }
+.zen-ws-btn svg { width: 17px; height: 17px; }
+.zen-ws-btn:hover { color: var(--text-normal); background-color: var(--background-modifier-hover); }
+.zen-ws-btn.has-color:hover { color: var(--ws-color); background-color: color-mix(in srgb, var(--ws-color) 12%, transparent); }
+.zen-ws-btn:active { transform: scale(0.92); }
+
+.zen-ws-btn.is-active {
+  color: var(--text-normal);
+  background-color: var(--background-modifier-active-hover);
+}
+.zen-ws-btn.is-active.has-color {
+  color: var(--ws-color);
+  background-color: color-mix(in srgb, var(--ws-color) 18%, transparent);
+}
+/* active indicator bar on the outer edge */
+.zen-ws-btn.is-active::before {
+  content: "";
+  position: absolute;
+  background-color: var(--ws-color);
+  border-radius: 3px;
+}
+.zen-ws-btn.is-active:not(.has-color)::before { background-color: var(--text-muted); }
+.mod-vertical .zen-ws-btn.is-active::before { left: -7px; top: 6px; bottom: 6px; width: 3px; }
+.mod-horizontal .zen-ws-btn.is-active::before { bottom: -5px; left: 7px; right: 7px; height: 3px; }
+
+/* colored dot on inactive colored workspaces */
+.zen-ws-btn.has-color:not(.is-active)::after {
+  content: "";
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background-color: var(--ws-color);
+}
+
+.zen-ws-add { color: var(--text-faint); opacity: 0.55; }
+.zen-ws-add:hover { opacity: 1; }
+.zen-ws-add svg { width: 15px; height: 15px; }
+
+/* drag & drop */
+.zen-ws-btn.is-dragging { opacity: 0.35; }
+.zen-ws-btn.drop-into {
+  outline: 2px dashed var(--ws-color, var(--interactive-accent));
+  outline-offset: 1px;
+  background-color: var(--background-modifier-hover);
+}
+.zen-ws-btn.drop-before, .zen-ws-btn.drop-after { box-shadow: none; }
+.mod-vertical .zen-ws-btn.drop-before { box-shadow: 0 -3px 0 0 var(--interactive-accent); }
+.mod-vertical .zen-ws-btn.drop-after { box-shadow: 0 3px 0 0 var(--interactive-accent); }
+.mod-horizontal .zen-ws-btn.drop-before { box-shadow: -3px 0 0 0 var(--interactive-accent); }
+.mod-horizontal .zen-ws-btn.drop-after { box-shadow: 3px 0 0 0 var(--interactive-accent); }
+
+/* --- shared icon chip --- */
+.zen-ws-chip {
+  --ws-color: var(--text-muted);
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
+  width: 28px;
   height: 28px;
-  padding: 0 6px;
-  border-radius: 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ws-color);
+  background-color: color-mix(in srgb, var(--ws-color) 16%, transparent);
+}
+.zen-ws-chip svg { width: 16px; height: 16px; }
+.zen-ws-chip.mod-large { width: 44px; height: 44px; border-radius: 12px; font-size: 16px; }
+.zen-ws-chip.mod-large svg { width: 24px; height: 24px; }
+
+/* --- hover card --- */
+.zen-ws-hover {
+  --ws-color: var(--text-muted);
+  position: fixed;
+  z-index: var(--layer-tooltip);
+  min-width: 190px;
+  max-width: 280px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background-color: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: var(--shadow-l);
+  pointer-events: none;
+  animation: zen-ws-pop 110ms ease-out;
+}
+.zen-ws-hover-head { display: flex; align-items: center; gap: 10px; }
+.zen-ws-hover-name { font-weight: 600; color: var(--text-normal); }
+.zen-ws-hover-meta { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.zen-ws-hover-tabs {
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  list-style: none;
+  border-top: 1px solid var(--background-modifier-border);
   font-size: var(--font-ui-small);
   color: var(--text-muted);
-  cursor: pointer;
-  opacity: 0.6;
-  transition: opacity 80ms, background-color 80ms;
 }
-.zen-ws-btn:hover { opacity: 1; background-color: var(--background-modifier-hover); }
-.zen-ws-btn.is-active { opacity: 1; color: var(--text-normal); background-color: var(--background-modifier-active-hover); }
-.zen-ws-btn svg { width: 16px; height: 16px; }
-.zen-ws-add { opacity: 0.4; }
+.zen-ws-hover-tabs li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 0; }
+.zen-ws-hover-tabs li::before { content: "·"; margin-right: 6px; color: var(--ws-color); }
+.zen-ws-hover-more { color: var(--text-faint); font-style: italic; }
+@keyframes zen-ws-pop { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
+
+/* --- name flash on switch --- */
+.zen-ws-flash {
+  --ws-color: var(--text-normal);
+  position: fixed;
+  z-index: var(--layer-notice);
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 22px;
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--background-primary) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ws-color) 35%, var(--background-modifier-border));
+  box-shadow: var(--shadow-l);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+  animation: zen-ws-flash 950ms ease forwards;
+}
+.zen-ws-flash-icon { display: flex; color: var(--ws-color); font-size: 18px; font-weight: 600; }
+.zen-ws-flash-icon svg { width: 24px; height: 24px; }
+.zen-ws-flash-name { font-size: 20px; font-weight: 600; color: var(--text-normal); }
+@keyframes zen-ws-flash {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.94); }
+  12% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  65% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(0.98); }
+}
+
+/* --- switch animation on the main area --- */
+.zen-ws-enter-next { animation: zen-ws-enter-next 150ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.zen-ws-enter-prev { animation: zen-ws-enter-prev 150ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@keyframes zen-ws-enter-next { from { opacity: 0.4; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes zen-ws-enter-prev { from { opacity: 0.4; transform: translateY(-12px); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .zen-ws-enter-next, .zen-ws-enter-prev, .zen-ws-hover { animation: none; }
+  .zen-ws-flash { animation-duration: 1ms; animation-delay: 700ms; }
+}
+
+/* --- tab bar tint --- */
+body.zen-ws-tint.zen-ws-has-color .mod-root .workspace-tab-header-container {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--zen-ws-color) 9%, transparent),
+    color-mix(in srgb, var(--zen-ws-color) 9%, transparent)
+  );
+}
+body.zen-ws-tint.zen-ws-has-color .mod-root .workspace-tab-header.is-active {
+  box-shadow: inset 0 2px 0 0 var(--zen-ws-color);
+}
+
+/* --- quick switcher --- */
+.zen-ws-suggestion { --ws-color: var(--text-muted); display: flex; align-items: center; gap: 10px; }
+.zen-ws-suggestion-body { flex: 1 1 auto; min-width: 0; }
+.zen-ws-suggestion-name { color: var(--text-normal); }
+.zen-ws-suggestion-meta { font-size: var(--font-ui-smaller); color: var(--text-muted); }
+.zen-ws-suggestion-key { font-size: var(--font-ui-smaller); color: var(--text-faint); }
+
+/* --- edit dialog --- */
+.zen-ws-edit { width: min(560px, 92vw); }
+.zen-ws-preview {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  background-color: var(--background-secondary);
+}
+.zen-ws-preview-name { --ws-color: var(--text-normal); font-size: 18px; font-weight: 600; color: var(--text-normal); }
+.zen-ws-icon-text { width: 110px; }
+.zen-ws-icon-search { width: 100%; margin: 0 0 8px; }
+.zen-ws-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(36px, 1fr));
+  gap: 4px;
+  max-height: 172px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 10px;
+  background-color: var(--background-secondary);
+  margin-bottom: 8px;
+}
+.zen-ws-icon-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.zen-ws-icon-cell:hover { background-color: var(--background-modifier-hover); color: var(--text-normal); }
+.zen-ws-icon-cell.is-selected { background-color: var(--interactive-accent); color: var(--text-on-accent); }
+.zen-ws-icon-cell svg { width: 18px; height: 18px; }
+.zen-ws-icon-empty { grid-column: 1 / -1; padding: 6px; font-size: var(--font-ui-small); color: var(--text-faint); }
+
+.zen-ws-swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: -4px 0 10px; }
+.zen-ws-swatch {
+  --ws-color: transparent;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background-color: var(--ws-color);
+  cursor: pointer;
+  color: var(--text-muted);
+  box-shadow: inset 0 0 0 1px var(--background-modifier-border);
+  transition: transform 80ms ease;
+}
+.zen-ws-swatch:hover { transform: scale(1.1); }
+.zen-ws-swatch svg { width: 14px; height: 14px; }
+.zen-ws-swatch.is-selected { box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 4px var(--text-normal); }
+.zen-ws-swatch.mod-custom input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+/* --- settings tab --- */
+.zen-ws-settings .setting-item > .zen-ws-chip { margin-right: 12px; }
+
+/* --- status bar --- */
 .zen-ws-status { cursor: pointer; }

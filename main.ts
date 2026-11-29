@@ -1,18 +1,23 @@
-import { App, Menu, Modal, Notice, Plugin, Setting, SuggestModal, debounce, setIcon } from "obsidian";
+import {
+	App, Menu, Modal, Notice, Plugin, PluginSettingTab, Setting, SuggestModal, TFile, WorkspaceLeaf,
+	debounce, getIconIds, setIcon,
+} from "obsidian";
+
+// ---------- types ----------
 
 interface Appearance {
 	/** Community theme name. undefined = use default; "" = Obsidian's built-in theme. */
 	theme?: string;
 	/** "obsidian" (dark) | "moonstone" (light). undefined = use default. */
 	mode?: string;
-	/** Hex accent color, e.g. "#7c3aed". undefined/"" = theme's own accent. */
+	/** Workspace color (hex). Tints the icon / tab bar and optionally Obsidian's accent. */
 	accent?: string;
 }
 
 interface Workspace {
 	id: string;
 	name: string;
-	/** Lucide icon name (e.g. "briefcase") or any short text/emoji. Empty = initials. */
+	/** Icon id (e.g. "lucide-book" or "book") or any short text/emoji. Empty = initials. */
 	icon: string;
 	/** Serialized main-area layout (from workspace.getLayout().main). null = never opened yet. */
 	main: any | null;
@@ -20,27 +25,63 @@ interface Workspace {
 	appearance?: Appearance;
 }
 
+interface Settings {
+	stripLocation: "ribbon" | "sidebar";
+	hoverCard: boolean;
+	flashName: boolean;
+	animate: boolean;
+	tintTabs: boolean;
+	colorAsAccent: boolean;
+}
+
 interface PluginData {
 	workspaces: Workspace[];
 	activeId: string | null;
-	/** Theme + mode used by workspaces that don't override them. Captured once from Obsidian's settings. */
+	/** Theme + mode used by workspaces that don't override them. */
 	defaultAppearance?: { theme: string; mode: string };
+	settings: Settings;
 }
 
-const DEFAULT_DATA: PluginData = { workspaces: [], activeId: null };
+const DEFAULT_SETTINGS: Settings = {
+	stripLocation: "ribbon",
+	hoverCard: true,
+	flashName: true,
+	animate: true,
+	tintTabs: true,
+	colorAsAccent: true,
+};
+
+const defaultData = (): PluginData => ({ workspaces: [], activeId: null, settings: { ...DEFAULT_SETTINGS } });
 
 const BACKUP_EVERY_MS = 30 * 60 * 1000;
 const BACKUPS_KEPT = 30;
 
+const PRESET_COLORS = ["#e11d48", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#0ea5e9", "#6366f1", "#a855f7", "#ec4899", "#64748b"];
+
+const POPULAR_ICONS = [
+	"home", "briefcase", "book", "book-open", "graduation-cap", "flask-conical", "brain", "lightbulb",
+	"code", "terminal", "cpu", "database", "pen-tool", "palette", "music", "camera", "film", "gamepad-2",
+	"heart", "star", "sparkles", "zap", "flame", "leaf", "sun", "moon", "coffee", "globe", "map", "plane",
+	"dumbbell", "target", "rocket", "calendar", "clock", "inbox", "archive", "folder", "file-text",
+	"list-todo", "check-square", "users", "user", "message-circle", "mail", "bookmark", "tag", "layers",
+	"box", "wallet", "shopping-cart", "landmark", "scale", "microscope", "calculator", "sigma",
+];
+
 const rid = () => Math.random().toString(36).slice(2, 10);
+
+// ---------- plugin ----------
 
 export default class ZenWorkspaces extends Plugin {
 	data!: PluginData;
 	private switching = false;
 	private stripEl: HTMLElement | null = null;
 	private statusEl!: HTMLElement;
-	private accentStyleEl: HTMLStyleElement | null = null;
+	private colorStyleEl: HTMLStyleElement | null = null;
+	private flashEl: HTMLElement | null = null;
+	private hover = new HoverCard(this);
 	private lastBackup = 0;
+	private dragWsId: string | null = null;
+	private draggedLeaf: WorkspaceLeaf | null = null;
 
 	private autoSave = debounce(
 		() => {
@@ -52,12 +93,20 @@ export default class ZenWorkspaces extends Plugin {
 		true
 	);
 
+	get cfg() {
+		return this.data.settings;
+	}
+
 	async onload() {
-		this.data = Object.assign({}, DEFAULT_DATA, await this.loadData());
+		const loaded = (await this.loadData()) ?? {};
+		this.data = Object.assign(defaultData(), loaded);
+		this.data.settings = Object.assign({ ...DEFAULT_SETTINGS }, loaded.settings);
 
 		this.statusEl = this.addStatusBarItem();
 		this.statusEl.addClass("zen-ws-status", "mod-clickable");
 		this.statusEl.onclick = () => new WorkspaceSuggest(this.app, this).open();
+
+		this.addSettingTab(new ZenSettingTab(this.app, this));
 
 		this.app.workspace.onLayoutReady(async () => {
 			if (!this.data.defaultAppearance) this.data.defaultAppearance = this.readAppearance();
@@ -80,7 +129,20 @@ export default class ZenWorkspaces extends Plugin {
 				})
 			);
 			this.registerEvent(this.app.workspace.on("quit", () => this.captureCurrent()));
+			// The ribbon can get rebuilt by Obsidian without a layout change; re-attach if so.
+			this.registerInterval(window.setInterval(() => { if (!this.stripEl?.isConnected) this.render(); }, 2000));
 		});
+
+		// Track which tab is being dragged so it can be dropped onto a workspace icon.
+		this.registerDomEvent(document, "dragstart", (e) => {
+			this.draggedLeaf = null;
+			const header = (e.target as HTMLElement | null)?.closest?.(".workspace-tab-header");
+			if (!header) return;
+			this.app.workspace.iterateRootLeaves((l) => {
+				if ((l as any).tabHeaderEl === header) this.draggedLeaf = l;
+			});
+		}, { capture: true });
+		this.registerDomEvent(document, "dragend", () => { this.draggedLeaf = null; }, { capture: true });
 
 		this.registerCommands();
 	}
@@ -91,7 +153,10 @@ export default class ZenWorkspaces extends Plugin {
 			this.saveData(this.data);
 		}
 		this.stripEl?.remove();
-		this.accentStyleEl?.remove();
+		this.colorStyleEl?.remove();
+		this.flashEl?.remove();
+		this.hover.hide();
+		document.body.removeClass("zen-ws-tint", "zen-ws-has-color");
 	}
 
 	// ---------- core ----------
@@ -136,15 +201,20 @@ export default class ZenWorkspaces extends Plugin {
 		if (this.switching || id === this.data.activeId) return;
 		const target = this.data.workspaces.find((w) => w.id === id);
 		if (!target) return;
+		const list = this.data.workspaces;
+		const dir = list.indexOf(target) > list.findIndex((w) => w.id === this.data.activeId) ? 1 : -1;
 
 		this.switching = true;
 		this.autoSave.cancel();
+		this.hover.hide();
 		try {
 			this.captureCurrent();
 			this.data.activeId = id;
 			this.render();
 			this.applyAppearance(target);
 			await this.applyLayout(target);
+			if (this.cfg.animate) this.animateMain(dir);
+			if (this.cfg.flashName) this.flash(target);
 			await this.persist();
 		} catch (e) {
 			console.error("Zen Workspaces: switch failed", e);
@@ -163,7 +233,7 @@ export default class ZenWorkspaces extends Plugin {
 	}
 
 	async createWorkspace(switchToIt = true) {
-		const res = await promptWorkspace(this, "New workspace", { name: "", icon: "", appearance: {} });
+		const res = await editWorkspaceDialog(this, "New workspace", { name: "", icon: "", appearance: {} });
 		if (!res) return;
 		const ws = this.makeWorkspace(res.name, res.icon);
 		ws.appearance = res.appearance;
@@ -174,7 +244,7 @@ export default class ZenWorkspaces extends Plugin {
 	}
 
 	async editWorkspace(ws: Workspace) {
-		const res = await promptWorkspace(this, "Edit workspace", { name: ws.name, icon: ws.icon, appearance: ws.appearance ?? {} });
+		const res = await editWorkspaceDialog(this, "Edit workspace", { name: ws.name, icon: ws.icon, appearance: ws.appearance ?? {} });
 		if (!res) return;
 		ws.name = res.name;
 		ws.icon = res.icon;
@@ -184,10 +254,16 @@ export default class ZenWorkspaces extends Plugin {
 		this.render();
 	}
 
-	async deleteWorkspace(ws: Workspace) {
+	async deleteWorkspace(ws: Workspace, ask = true): Promise<boolean> {
 		if (this.data.workspaces.length < 2) {
 			new Notice("Can't delete the only workspace.");
-			return;
+			return false;
+		}
+		if (ask) {
+			const n = this.tabInfo(ws).count;
+			const ok = await confirmDialog(this.app, `Delete "${ws.name}"?`,
+				`Its ${n} tab${n === 1 ? "" : "s"} will be closed. A backup is taken first, so you can restore it.`, "Delete");
+			if (!ok) return false;
 		}
 		await this.backup("before-delete");
 		if (ws.id === this.data.activeId) {
@@ -197,6 +273,7 @@ export default class ZenWorkspaces extends Plugin {
 		this.data.workspaces = this.data.workspaces.filter((w) => w.id !== ws.id);
 		await this.persist();
 		this.render();
+		return true;
 	}
 
 	async moveWorkspace(ws: Workspace, dir: 1 | -1) {
@@ -209,32 +286,75 @@ export default class ZenWorkspaces extends Plugin {
 		this.render();
 	}
 
-	/** Move the active tab into another workspace's saved layout. */
-	async moveActiveTabTo(target: Workspace) {
-		const leaf = this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit);
-		if (!leaf || target.id === this.data.activeId) return;
-		const state = leaf.getViewState();
+	/** Reorder: put workspace `id` before or after `target`. */
+	async reorder(id: string, target: Workspace, after: boolean) {
+		const list = this.data.workspaces;
+		const moving = list.find((w) => w.id === id);
+		if (!moving || moving === target) return;
+		list.splice(list.indexOf(moving), 1);
+		list.splice(list.indexOf(target) + (after ? 1 : 0), 0, moving);
+		await this.persist();
+		this.render();
+	}
+
+	/** Add a tab (view state) to another workspace's saved layout. */
+	private addStateTo(target: Workspace, state: any) {
 		if (!target.main) {
-			target.main = {
-				id: rid(),
-				type: "split",
-				direction: "vertical",
-				children: [{ id: rid(), type: "tabs", children: [] }],
-			};
+			target.main = { id: rid(), type: "split", direction: "vertical", children: [{ id: rid(), type: "tabs", children: [] }] };
 		}
 		const tabs = findFirstTabs(target.main);
-		if (!tabs) {
-			new Notice("Couldn't find a tab group in that workspace.");
-			return;
-		}
+		if (!tabs) throw new Error("no tab group in target workspace");
+		// Drop placeholder "New tab"s so the moved tab doesn't sit next to an empty one.
+		tabs.children = tabs.children.filter((c: any) => c.state?.type !== "empty");
 		const leafId = rid();
 		tabs.children.push({ id: leafId, type: "leaf", state });
 		tabs.currentTab = tabs.children.length - 1;
 		target.active = leafId;
+	}
+
+	async moveLeafTo(leaf: WorkspaceLeaf, target: Workspace) {
+		if (target.id === this.data.activeId) return;
+		try {
+			this.addStateTo(target, leaf.getViewState());
+		} catch {
+			new Notice("Couldn't find a tab group in that workspace.");
+			return;
+		}
 		leaf.detach();
 		this.captureCurrent();
 		await this.persist();
+		this.render();
 		new Notice(`Moved tab to "${target.name}"`);
+	}
+
+	async moveActiveTabTo(target: Workspace) {
+		const leaf = this.app.workspace.getMostRecentLeaf(this.app.workspace.rootSplit);
+		if (leaf) await this.moveLeafTo(leaf, target);
+	}
+
+	async openFileIn(file: TFile, target: Workspace) {
+		if (target.id === this.data.activeId) {
+			await this.app.workspace.getLeaf("tab").openFile(file);
+			return;
+		}
+		const type = (this.app as any).viewRegistry?.getTypeByExtension?.(file.extension) ?? "markdown";
+		this.addStateTo(target, { type, state: { file: file.path }, title: file.basename });
+		await this.persist();
+		this.render();
+		new Notice(`Opened "${file.basename}" in "${target.name}"`);
+	}
+
+	/** Tab count + titles for a workspace (live for the current one). */
+	tabInfo(ws: Workspace): { count: number; titles: string[] } {
+		const main = ws.id === this.data.activeId ? this.app.workspace.getLayout().main : ws.main;
+		const leaves: any[] = [];
+		const walk = (n: any) => {
+			if (!n) return;
+			if (n.type === "leaf") leaves.push(n);
+			for (const c of n.children ?? []) walk(c);
+		};
+		walk(main);
+		return { count: leaves.length, titles: leaves.map(leafTitle) };
 	}
 
 	// ---------- appearance ----------
@@ -249,7 +369,7 @@ export default class ZenWorkspaces extends Plugin {
 		return Object.keys(themes).sort((x, y) => x.localeCompare(y));
 	}
 
-	/** Apply a workspace's theme / light-dark mode / accent, falling back to the defaults. */
+	/** Apply a workspace's theme / light-dark mode / color, falling back to the defaults. */
 	applyAppearance(ws: Workspace) {
 		const a = this.app as any;
 		const def = this.data.defaultAppearance ?? this.readAppearance();
@@ -266,20 +386,59 @@ export default class ZenWorkspaces extends Plugin {
 		} catch (e) {
 			console.error("Zen Workspaces: couldn't apply theme", e);
 		}
-		this.applyAccent(ws.appearance?.accent);
+		this.applyColor(ws.appearance?.accent);
 	}
 
-	private applyAccent(hex?: string) {
+	private applyColor(hex?: string) {
 		const hsl = hex ? hexToHsl(hex) : null;
+		document.body.toggleClass("zen-ws-tint", this.cfg.tintTabs);
+		document.body.toggleClass("zen-ws-has-color", !!hsl);
 		if (!hsl) {
-			this.accentStyleEl?.remove();
-			this.accentStyleEl = null;
+			this.colorStyleEl?.remove();
+			this.colorStyleEl = null;
 			return;
 		}
-		if (!this.accentStyleEl) this.accentStyleEl = document.head.createEl("style", { attr: { id: "zen-ws-accent" } });
+		if (!this.colorStyleEl) this.colorStyleEl = document.head.createEl("style", { attr: { id: "zen-ws-color" } });
 		const [h, s, l] = hsl;
-		this.accentStyleEl.textContent =
-			`body { --accent-h: ${h} !important; --accent-s: ${s}% !important; --accent-l: ${l}% !important; }`;
+		let css = `body { --zen-ws-color: ${hex}; }`;
+		if (this.cfg.colorAsAccent) {
+			css += ` body { --accent-h: ${h} !important; --accent-s: ${s}% !important; --accent-l: ${l}% !important; }`;
+		}
+		this.colorStyleEl.textContent = css;
+	}
+
+	/** Re-apply everything after a settings change. */
+	refresh() {
+		const ws = this.current();
+		if (ws) this.applyColor(ws.appearance?.accent);
+		this.stripEl?.remove();
+		this.stripEl = null;
+		this.render();
+	}
+
+	// ---------- switch effects ----------
+
+	private animateMain(dir: number) {
+		const el = (this.app.workspace.rootSplit as any)?.containerEl as HTMLElement | undefined;
+		if (!el) return;
+		el.removeClass("zen-ws-enter-next", "zen-ws-enter-prev");
+		void el.offsetWidth; // restart the animation
+		el.addClass(dir > 0 ? "zen-ws-enter-next" : "zen-ws-enter-prev");
+		window.setTimeout(() => el.removeClass("zen-ws-enter-next", "zen-ws-enter-prev"), 300);
+	}
+
+	private flash(ws: Workspace) {
+		this.flashEl?.remove();
+		const root = (this.app.workspace.rootSplit as any)?.containerEl as HTMLElement | undefined;
+		const r = root?.getBoundingClientRect() ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+		const el = document.body.createDiv({ cls: "zen-ws-flash" });
+		el.style.left = `${r.left + r.width / 2}px`;
+		el.style.top = `${r.top + r.height * 0.42}px`;
+		if (ws.appearance?.accent) el.style.setProperty("--ws-color", ws.appearance.accent);
+		renderIcon(el.createDiv({ cls: "zen-ws-flash-icon" }), ws);
+		el.createDiv({ cls: "zen-ws-flash-name", text: ws.name });
+		this.flashEl = el;
+		window.setTimeout(() => { el.remove(); if (this.flashEl === el) this.flashEl = null; }, 1000);
 	}
 
 	// ---------- backups ----------
@@ -296,8 +455,8 @@ export default class ZenWorkspaces extends Plugin {
 			if (!(await ad.exists(dir))) await ad.mkdir(dir);
 			await ad.write(`${dir}/${timestamp()}_${reason}.json`, JSON.stringify(this.data, null, 1));
 			this.lastBackup = Date.now();
-			const files = (await this.listBackups()).slice(BACKUPS_KEPT);
-			for (const f of files) await ad.remove(f);
+			const old = (await this.listBackups()).slice(BACKUPS_KEPT);
+			for (const f of old) await ad.remove(f);
 		} catch (e) {
 			console.error("Zen Workspaces: backup failed", e);
 		}
@@ -327,7 +486,8 @@ export default class ZenWorkspaces extends Plugin {
 		this.switching = true;
 		this.autoSave.cancel();
 		try {
-			this.data = Object.assign({}, DEFAULT_DATA, parsed);
+			// Restore workspaces only; keep the current plugin settings.
+			this.data = Object.assign(defaultData(), parsed, { settings: this.data.settings });
 			if (!this.current()) this.data.activeId = this.data.workspaces[0].id;
 			const ws = this.current()!;
 			this.applyAppearance(ws);
@@ -343,7 +503,7 @@ export default class ZenWorkspaces extends Plugin {
 		}
 	}
 
-	// ---------- UI ----------
+	// ---------- strip UI ----------
 
 	render() {
 		const ws = this.current();
@@ -351,13 +511,27 @@ export default class ZenWorkspaces extends Plugin {
 		this.renderStrip();
 	}
 
+	private stripHost(): { host: HTMLElement; vertical: boolean } | null {
+		const ribbonOn = (this.app.vault as any).getConfig?.("showRibbon") !== false;
+		if (this.cfg.stripLocation === "ribbon" && ribbonOn) {
+			const rib = (this.app.workspace.leftRibbon as any)?.containerEl as HTMLElement | undefined;
+			if (rib) return { host: rib, vertical: true };
+		}
+		const side = (this.app.workspace.leftSplit as any)?.containerEl as HTMLElement | undefined;
+		return side ? { host: side, vertical: false } : null;
+	}
+
 	private renderStrip() {
-		const host: HTMLElement | undefined = (this.app.workspace.leftSplit as any)?.containerEl;
-		if (!host) return;
+		const where = this.stripHost();
+		if (!where) return;
+		const { host, vertical } = where;
 		if (!this.stripEl || this.stripEl.parentElement !== host) {
 			this.stripEl?.remove();
-			this.stripEl = host.createDiv({ cls: "zen-ws-strip" });
-			this.stripEl.addEventListener(
+			const strip = createDiv({ cls: ["zen-ws-strip", vertical ? "mod-vertical" : "mod-horizontal"] });
+			const actions = vertical ? host.querySelector(":scope > .side-dock-actions") : null;
+			if (actions) actions.insertAdjacentElement("afterend", strip);
+			else host.appendChild(strip);
+			strip.addEventListener(
 				"wheel",
 				(e: WheelEvent) => {
 					e.preventDefault();
@@ -366,32 +540,107 @@ export default class ZenWorkspaces extends Plugin {
 				},
 				{ passive: false }
 			);
+			this.stripEl = strip;
 		}
 		const strip = this.stripEl;
 		strip.empty();
 
-		for (const ws of this.data.workspaces) {
-			const btn = strip.createDiv({ cls: "zen-ws-btn" });
-			if (ws.id === this.data.activeId) btn.addClass("is-active");
-			btn.setAttr("aria-label", ws.name);
-			renderIcon(btn, ws);
-			btn.onclick = () => this.switchTo(ws.id);
-			btn.oncontextmenu = (e) => {
-				const menu = new Menu();
-				menu.addItem((i) => i.setTitle("Edit name / icon / theme").setIcon("pencil").onClick(() => this.editWorkspace(ws)));
-				menu.addItem((i) => i.setTitle("Move left").setIcon("arrow-left").onClick(() => this.moveWorkspace(ws, -1)));
-				menu.addItem((i) => i.setTitle("Move right").setIcon("arrow-right").onClick(() => this.moveWorkspace(ws, 1)));
-				menu.addSeparator();
-				menu.addItem((i) => i.setTitle("Delete workspace").setIcon("trash").onClick(() => this.deleteWorkspace(ws)));
-				menu.showAtMouseEvent(e);
-			};
-		}
+		for (const ws of this.data.workspaces) this.renderButton(strip, ws, vertical);
 
 		const add = strip.createDiv({ cls: "zen-ws-btn zen-ws-add" });
 		add.setAttr("aria-label", "New workspace");
 		setIcon(add, "plus");
 		add.onclick = () => this.createWorkspace();
 	}
+
+	private renderButton(strip: HTMLElement, ws: Workspace, vertical: boolean) {
+		const btn = strip.createDiv({ cls: "zen-ws-btn" });
+		if (ws.id === this.data.activeId) btn.addClass("is-active");
+		if (ws.appearance?.accent) {
+			btn.addClass("has-color");
+			btn.style.setProperty("--ws-color", ws.appearance.accent);
+		}
+		if (!this.cfg.hoverCard) btn.setAttr("aria-label", ws.name);
+		renderIcon(btn.createDiv({ cls: "zen-ws-btn-icon" }), ws);
+
+		btn.onclick = () => this.switchTo(ws.id);
+		btn.oncontextmenu = (e) => {
+			this.hover.hide();
+			const menu = new Menu();
+			menu.addItem((i) => i.setTitle("Edit workspace…").setIcon("pencil").onClick(() => this.editWorkspace(ws)));
+			menu.addItem((i) => i.setTitle(vertical ? "Move up" : "Move left").setIcon(vertical ? "arrow-up" : "arrow-left").onClick(() => this.moveWorkspace(ws, -1)));
+			menu.addItem((i) => i.setTitle(vertical ? "Move down" : "Move right").setIcon(vertical ? "arrow-down" : "arrow-right").onClick(() => this.moveWorkspace(ws, 1)));
+			menu.addSeparator();
+			menu.addItem((i) => i.setTitle("Delete workspace").setIcon("trash").onClick(() => this.deleteWorkspace(ws)));
+			menu.showAtMouseEvent(e);
+		};
+		if (this.cfg.hoverCard) {
+			btn.addEventListener("mouseenter", () => this.hover.show(btn, ws, vertical));
+			btn.addEventListener("mouseleave", () => this.hover.hide());
+		}
+
+		// Drag to reorder.
+		btn.draggable = true;
+		btn.addEventListener("dragstart", (e) => {
+			this.dragWsId = ws.id;
+			this.hover.hide();
+			e.dataTransfer?.setData("text/plain", ws.name);
+			if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+			btn.addClass("is-dragging");
+		});
+		btn.addEventListener("dragend", () => {
+			this.dragWsId = null;
+			strip.querySelectorAll(".zen-ws-btn").forEach((b) => b.removeClass("is-dragging", "drop-before", "drop-after", "drop-into"));
+		});
+
+		// Drop target: reorder / move a tab here / open a file here.
+		const clear = () => btn.removeClass("drop-before", "drop-after", "drop-into");
+		btn.addEventListener("dragover", (e) => {
+			const kind = this.dragKind();
+			if (!kind) return;
+			e.preventDefault();
+			e.stopPropagation();
+			if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+			clear();
+			if (kind === "reorder") {
+				if (this.dragWsId === ws.id) return;
+				btn.addClass(this.dropAfter(e, btn, vertical) ? "drop-after" : "drop-before");
+			} else if (ws.id !== this.data.activeId || kind === "file") {
+				btn.addClass("drop-into");
+			}
+		});
+		btn.addEventListener("dragleave", clear);
+		btn.addEventListener("drop", (e) => {
+			const kind = this.dragKind();
+			if (!kind) return;
+			e.preventDefault();
+			e.stopPropagation();
+			clear();
+			if (kind === "reorder" && this.dragWsId) this.reorder(this.dragWsId, ws, this.dropAfter(e, btn, vertical));
+			else if (kind === "tab" && this.draggedLeaf) this.moveLeafTo(this.draggedLeaf, ws);
+			else if (kind === "file") {
+				const file = (this.app as any).dragManager?.draggable?.file;
+				if (file instanceof TFile) this.openFileIn(file, ws);
+			}
+			this.dragWsId = null;
+			this.draggedLeaf = null;
+		});
+	}
+
+	private dragKind(): "reorder" | "tab" | "file" | null {
+		if (this.dragWsId) return "reorder";
+		if (this.draggedLeaf) return "tab";
+		const d = (this.app as any).dragManager?.draggable;
+		if (d?.type === "file" && d.file instanceof TFile) return "file";
+		return null;
+	}
+
+	private dropAfter(e: DragEvent, el: HTMLElement, vertical: boolean) {
+		const r = el.getBoundingClientRect();
+		return vertical ? e.clientY > r.top + r.height / 2 : e.clientX > r.left + r.width / 2;
+	}
+
+	// ---------- commands ----------
 
 	private registerCommands() {
 		this.addCommand({ id: "switch", name: "Switch workspace…", callback: () => new WorkspaceSuggest(this.app, this).open() });
@@ -400,7 +649,7 @@ export default class ZenWorkspaces extends Plugin {
 		this.addCommand({ id: "new", name: "New workspace", callback: () => this.createWorkspace() });
 		this.addCommand({
 			id: "edit",
-			name: "Edit current workspace (name / icon / theme)",
+			name: "Edit current workspace (name / icon / color / theme)",
 			callback: () => { const ws = this.current(); if (ws) this.editWorkspace(ws); },
 		});
 		this.addCommand({
@@ -430,11 +679,7 @@ export default class ZenWorkspaces extends Plugin {
 		this.addCommand({
 			id: "set-default-theme",
 			name: "Use current Obsidian theme as the default for workspaces",
-			callback: async () => {
-				this.data.defaultAppearance = this.readAppearance();
-				await this.persist();
-				new Notice(`Default theme set to "${this.data.defaultAppearance.theme || "Default"}".`);
-			},
+			callback: () => this.setDefaultThemeFromCurrent(),
 		});
 		for (let n = 1; n <= 9; n++) {
 			this.addCommand({
@@ -443,6 +688,59 @@ export default class ZenWorkspaces extends Plugin {
 				callback: () => { const ws = this.data.workspaces[n - 1]; if (ws) this.switchTo(ws.id); },
 			});
 		}
+	}
+
+	async setDefaultThemeFromCurrent() {
+		this.data.defaultAppearance = this.readAppearance();
+		await this.persist();
+		new Notice(`Default theme set to "${this.data.defaultAppearance.theme || "Obsidian default"}".`);
+	}
+}
+
+// ---------- hover card ----------
+
+class HoverCard {
+	private el: HTMLElement | null = null;
+	private timer = 0;
+	constructor(private plugin: ZenWorkspaces) {}
+
+	show(anchor: HTMLElement, ws: Workspace, vertical: boolean) {
+		this.hide();
+		this.timer = window.setTimeout(() => this.open(anchor, ws, vertical), 300);
+	}
+
+	hide() {
+		window.clearTimeout(this.timer);
+		this.el?.remove();
+		this.el = null;
+	}
+
+	private open(anchor: HTMLElement, ws: Workspace, vertical: boolean) {
+		if (!anchor.isConnected) return;
+		const { count, titles } = this.plugin.tabInfo(ws);
+		const el = document.body.createDiv({ cls: "zen-ws-hover" });
+		if (ws.appearance?.accent) el.style.setProperty("--ws-color", ws.appearance.accent);
+		const head = el.createDiv({ cls: "zen-ws-hover-head" });
+		const chip = head.createDiv({ cls: "zen-ws-chip" });
+		renderIcon(chip, ws);
+		const text = head.createDiv();
+		text.createDiv({ cls: "zen-ws-hover-name", text: ws.name });
+		const cur = ws.id === this.plugin.data.activeId;
+		text.createDiv({ cls: "zen-ws-hover-meta", text: `${count} tab${count === 1 ? "" : "s"}${cur ? " · current" : ""}` });
+		if (titles.length) {
+			const ul = el.createEl("ul", { cls: "zen-ws-hover-tabs" });
+			for (const t of titles.slice(0, 6)) ul.createEl("li", { text: t });
+			if (titles.length > 6) ul.createEl("li", { cls: "zen-ws-hover-more", text: `+${titles.length - 6} more` });
+		}
+		const r = anchor.getBoundingClientRect();
+		if (vertical) {
+			el.style.left = `${r.right + 10}px`;
+			el.style.top = `${Math.min(r.top, window.innerHeight - el.offsetHeight - 8)}px`;
+		} else {
+			el.style.left = `${Math.max(8, r.left)}px`;
+			el.style.top = `${r.top - el.offsetHeight - 10}px`;
+		}
+		this.el = el;
 	}
 }
 
@@ -474,6 +772,15 @@ function findFirstTabs(node: any): any | null {
 	return null;
 }
 
+function leafTitle(leaf: any): string {
+	const s = leaf.state ?? {};
+	if (s.title) return s.title;
+	const file: string | undefined = s.state?.file;
+	if (file) return file.split("/").pop()!.replace(/\.md$/, "");
+	if (s.type === "empty") return "New tab";
+	return s.type ?? "Tab";
+}
+
 function timestamp(): string {
 	const d = new Date();
 	const p = (n: number) => String(n).padStart(2, "0");
@@ -497,7 +804,10 @@ function hexToHsl(hex: string): [number, number, number] | null {
 	return [Math.round(h), Math.round(s * 100), Math.round(l * 100)];
 }
 
-function renderIcon(el: HTMLElement, ws: Workspace) {
+const stripLucide = (id: string) => id.replace(/^lucide-/, "");
+
+function renderIcon(el: HTMLElement, ws: { name: string; icon: string }) {
+	el.empty();
 	if (ws.icon) {
 		setIcon(el, ws.icon);
 		if (el.querySelector("svg")) return;
@@ -508,18 +818,57 @@ function renderIcon(el: HTMLElement, ws: Workspace) {
 	el.setText(initials || "?");
 }
 
+function confirmDialog(app: App, title: string, body: string, cta: string): Promise<boolean> {
+	return new Promise((resolve) => {
+		const m = new Modal(app);
+		let ok = false;
+		m.titleEl.setText(title);
+		m.contentEl.createEl("p", { text: body });
+		new Setting(m.contentEl)
+			.addButton((b) => b.setButtonText("Cancel").onClick(() => m.close()))
+			.addButton((b) => b.setButtonText(cta).setWarning().onClick(() => { ok = true; m.close(); }));
+		m.onClose = () => resolve(ok);
+		m.open();
+	});
+}
+
+// ---------- switcher modals ----------
+
 class WorkspaceSuggest extends SuggestModal<Workspace> {
 	constructor(app: App, private plugin: ZenWorkspaces, private onPick?: (ws: Workspace) => void) {
 		super(app);
+		this.modalEl.addClass("zen-ws-switcher");
 		this.setPlaceholder(onPick ? "Move tab to workspace…" : "Switch to workspace…");
+		this.setInstructions([
+			{ command: "1–9", purpose: "jump" },
+			{ command: "↵", purpose: onPick ? "move here" : "switch" },
+			{ command: "esc", purpose: "close" },
+		]);
+		// Number keys jump straight to a workspace (when the search box is empty).
+		this.inputEl.addEventListener("keydown", (e) => {
+			if (!/^[1-9]$/.test(e.key) || this.inputEl.value !== "") return;
+			const ws = this.plugin.data.workspaces[Number(e.key) - 1];
+			if (!ws) return;
+			e.preventDefault();
+			this.close();
+			this.onChooseSuggestion(ws);
+		});
 	}
 	getSuggestions(q: string) {
 		const s = q.toLowerCase();
 		return this.plugin.data.workspaces.filter((w) => w.name.toLowerCase().includes(s));
 	}
 	renderSuggestion(ws: Workspace, el: HTMLElement) {
-		const isActive = ws.id === this.plugin.data.activeId;
-		el.setText(ws.name + (isActive ? "  (current)" : ""));
+		el.addClass("zen-ws-suggestion");
+		if (ws.appearance?.accent) el.style.setProperty("--ws-color", ws.appearance.accent);
+		renderIcon(el.createDiv({ cls: "zen-ws-chip" }), ws);
+		const body = el.createDiv({ cls: "zen-ws-suggestion-body" });
+		body.createDiv({ cls: "zen-ws-suggestion-name", text: ws.name });
+		const { count } = this.plugin.tabInfo(ws);
+		const cur = ws.id === this.plugin.data.activeId;
+		body.createDiv({ cls: "zen-ws-suggestion-meta", text: `${count} tab${count === 1 ? "" : "s"}${cur ? " · current" : ""}` });
+		const idx = this.plugin.data.workspaces.indexOf(ws);
+		if (idx < 9) el.createEl("kbd", { cls: "zen-ws-suggestion-key", text: String(idx + 1) });
 	}
 	onChooseSuggestion(ws: Workspace) {
 		if (this.onPick) this.onPick(ws);
@@ -536,14 +885,20 @@ class BackupSuggest extends SuggestModal<string> {
 		return this.files.filter((f) => f.toLowerCase().includes(q.toLowerCase()));
 	}
 	renderSuggestion(f: string, el: HTMLElement) {
-		// "2026-11-30_14-05-33_auto.json" → "2026-11-30 14:05:33 · auto"
-		const m = /(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)_(.+)\.json$/.exec(f);
-		el.setText(m ? `${m[1]} ${m[2]}:${m[3]}:${m[4]} · ${m[5]}` : f.split("/").pop()!);
+		el.setText(backupLabel(f));
 	}
 	onChooseSuggestion(f: string) {
 		this.onPick(f);
 	}
 }
+
+/** "…/2026-11-30_14-05-33_auto.json" → "2026-11-30 14:05:33 · auto" */
+function backupLabel(f: string): string {
+	const m = /(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)_(.+)\.json$/.exec(f);
+	return m ? `${m[1]} ${m[2]}:${m[3]}:${m[4]} · ${m[5]}` : f.split("/").pop()!;
+}
+
+// ---------- edit dialog ----------
 
 interface WorkspaceForm {
 	name: string;
@@ -553,71 +908,269 @@ interface WorkspaceForm {
 
 const KEEP = "__default__";
 
-function promptWorkspace(plugin: ZenWorkspaces, title: string, init: WorkspaceForm): Promise<WorkspaceForm | null> {
-	return new Promise((resolve) => {
-		const app = plugin.app;
-		let { name, icon } = init;
-		const ap: Appearance = { ...init.appearance };
-		const modal = new Modal(app);
-		let done = false;
-		const submit = () => {
-			if (!name.trim()) { new Notice("Name can't be empty."); return; }
-			done = true;
-			const clean: Appearance = {};
-			if (ap.theme !== undefined) clean.theme = ap.theme;
-			if (ap.mode) clean.mode = ap.mode;
-			if (ap.accent) clean.accent = ap.accent;
-			resolve({ name: name.trim(), icon: icon.trim(), appearance: clean });
-			modal.close();
-		};
-		const onEnter = (el: HTMLInputElement) => el.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+function editWorkspaceDialog(plugin: ZenWorkspaces, title: string, init: WorkspaceForm): Promise<WorkspaceForm | null> {
+	return new Promise((resolve) => new WorkspaceEditModal(plugin, title, init, resolve).open());
+}
 
-		modal.titleEl.setText(title);
-		new Setting(modal.contentEl).setName("Name").addText((t) => {
-			t.setValue(name).onChange((v) => (name = v));
-			onEnter(t.inputEl);
+class WorkspaceEditModal extends Modal {
+	private form: WorkspaceForm;
+	private done = false;
+	private previewChip!: HTMLElement;
+	private previewName!: HTMLElement;
+	private gridEl!: HTMLElement;
+	private swatchesEl!: HTMLElement;
+	private iconText!: HTMLInputElement;
+	private query = "";
+	private allIcons: string[];
+
+	constructor(private plugin: ZenWorkspaces, private heading: string, init: WorkspaceForm, private resolve: (f: WorkspaceForm | null) => void) {
+		super(plugin.app);
+		this.form = { name: init.name, icon: init.icon, appearance: { ...init.appearance } };
+		this.allIcons = getIconIds().filter((id) => id.startsWith("lucide-"));
+	}
+
+	onOpen() {
+		this.modalEl.addClass("zen-ws-edit");
+		this.titleEl.setText(this.heading);
+		const c = this.contentEl;
+
+		// Live preview.
+		const prev = c.createDiv({ cls: "zen-ws-preview" });
+		this.previewChip = prev.createDiv({ cls: "zen-ws-chip mod-large" });
+		this.previewName = prev.createDiv({ cls: "zen-ws-preview-name" });
+
+		new Setting(c).setName("Name").addText((t) => {
+			t.setPlaceholder("e.g. Study").setValue(this.form.name).onChange((v) => { this.form.name = v; this.updatePreview(); });
+			t.inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") this.submit(); });
 			setTimeout(() => t.inputEl.focus(), 0);
 		});
-		new Setting(modal.contentEl)
-			.setName("Icon")
-			.setDesc("Optional. A Lucide icon name (e.g. briefcase, book, flask-conical) or an emoji.")
-			.addText((t) => {
-				t.setValue(icon).onChange((v) => (icon = v));
-				onEnter(t.inputEl);
-			});
 
-		const def = plugin.data.defaultAppearance;
-		new Setting(modal.contentEl)
+		// Icon picker.
+		new Setting(c)
+			.setName("Icon")
+			.setDesc("Pick one below, or type an emoji. Clear it to show initials.")
+			.addText((t) => {
+				this.iconText = t.inputEl;
+				t.setPlaceholder("emoji or icon").setValue(stripLucide(this.form.icon)).onChange((v) => {
+					this.form.icon = v.trim();
+					this.updatePreview();
+					this.renderGrid();
+				});
+				t.inputEl.addClass("zen-ws-icon-text");
+			})
+			.addExtraButton((b) => b.setIcon("x").setTooltip("Use initials").onClick(() => this.setIconValue("")));
+		const search = c.createEl("input", { cls: "zen-ws-icon-search", attr: { type: "search", placeholder: `Search ${this.allIcons.length} icons…` } });
+		search.addEventListener("input", () => { this.query = search.value.trim().toLowerCase(); this.renderGrid(); });
+		this.gridEl = c.createDiv({ cls: "zen-ws-icon-grid" });
+		this.renderGrid();
+
+		// Color.
+		new Setting(c).setName("Color").setDesc("Tints the icon and tab bar, and (if enabled in settings) Obsidian's accent.");
+		this.swatchesEl = c.createDiv({ cls: "zen-ws-swatches" });
+		this.renderSwatches();
+
+		// Theme + mode.
+		const def = this.plugin.data.defaultAppearance;
+		const ap = this.form.appearance;
+		new Setting(c)
 			.setName("Theme")
 			.setDesc("Switches when you enter this workspace.")
 			.addDropdown((d) => {
-				d.addOption(KEEP, `Use default (${def?.theme || "Default"})`);
+				d.addOption(KEEP, `Use default (${def?.theme || "Obsidian default"})`);
 				d.addOption("", "Obsidian default");
-				for (const t of plugin.installedThemes()) d.addOption(t, t);
+				for (const t of this.plugin.installedThemes()) d.addOption(t, t);
 				d.setValue(ap.theme === undefined ? KEEP : ap.theme);
 				d.onChange((v) => (ap.theme = v === KEEP ? undefined : v));
 			});
-		new Setting(modal.contentEl).setName("Light / dark").addDropdown((d) => {
+		new Setting(c).setName("Light / dark").addDropdown((d) => {
 			d.addOption("", `Use default (${def?.mode === "moonstone" ? "light" : "dark"})`);
 			d.addOption("obsidian", "Dark");
 			d.addOption("moonstone", "Light");
 			d.setValue(ap.mode ?? "");
 			d.onChange((v) => (ap.mode = v || undefined));
 		});
-		const accent = new Setting(modal.contentEl).setName("Accent color");
-		const setDesc = () => accent.setDesc(ap.accent ? ap.accent : "Using the theme's accent.");
-		setDesc();
-		accent
-			.addColorPicker((c) => {
-				c.setValue(ap.accent || "#7c3aed");
-				c.onChange((v) => { ap.accent = v; setDesc(); });
-			})
-			.addExtraButton((b) =>
-				b.setIcon("rotate-ccw").setTooltip("Use theme accent").onClick(() => { ap.accent = undefined; setDesc(); })
+
+		new Setting(c)
+			.addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()))
+			.addButton((b) => b.setButtonText("Save").setCta().onClick(() => this.submit()));
+
+		this.updatePreview();
+	}
+
+	onClose() {
+		this.contentEl.empty();
+		if (!this.done) this.resolve(null);
+	}
+
+	private submit() {
+		if (!this.form.name.trim()) { new Notice("Name can't be empty."); return; }
+		const ap = this.form.appearance;
+		const clean: Appearance = {};
+		if (ap.theme !== undefined) clean.theme = ap.theme;
+		if (ap.mode) clean.mode = ap.mode;
+		if (ap.accent) clean.accent = ap.accent;
+		this.done = true;
+		this.resolve({ name: this.form.name.trim(), icon: this.form.icon.trim(), appearance: clean });
+		this.close();
+	}
+
+	private setIconValue(icon: string) {
+		this.form.icon = icon;
+		this.iconText.value = stripLucide(icon);
+		this.updatePreview();
+		this.renderGrid();
+	}
+
+	private updatePreview() {
+		const name = this.form.name.trim() || "Workspace";
+		renderIcon(this.previewChip, { name, icon: this.form.icon });
+		this.previewName.setText(name);
+		const color = this.form.appearance.accent;
+		for (const el of [this.previewChip, this.previewName]) {
+			if (color) el.style.setProperty("--ws-color", color);
+			else el.style.removeProperty("--ws-color");
+		}
+	}
+
+	private renderGrid() {
+		const grid = this.gridEl;
+		grid.empty();
+		const q = this.query;
+		const ids = q
+			? this.allIcons.filter((id) => id.includes(q))
+			: POPULAR_ICONS.map((n) => `lucide-${n}`).filter((id) => this.allIcons.includes(id));
+		const selected = stripLucide(this.form.icon);
+		for (const id of ids.slice(0, 120)) {
+			const cell = grid.createDiv({ cls: "zen-ws-icon-cell", attr: { "aria-label": stripLucide(id) } });
+			setIcon(cell, id);
+			if (stripLucide(id) === selected) cell.addClass("is-selected");
+			cell.onclick = () => this.setIconValue(id);
+		}
+		if (ids.length === 0) grid.createDiv({ cls: "zen-ws-icon-empty", text: "No icons match." });
+		else if (ids.length > 120) grid.createDiv({ cls: "zen-ws-icon-empty", text: `+${ids.length - 120} more, keep typing…` });
+	}
+
+	private renderSwatches() {
+		const el = this.swatchesEl;
+		el.empty();
+		const ap = this.form.appearance;
+		const pick = (c?: string) => { ap.accent = c; this.renderSwatches(); this.updatePreview(); };
+
+		const none = el.createDiv({ cls: "zen-ws-swatch mod-none", attr: { "aria-label": "No color" } });
+		setIcon(none, "ban");
+		if (!ap.accent) none.addClass("is-selected");
+		none.onclick = () => pick(undefined);
+
+		for (const c of PRESET_COLORS) {
+			const s = el.createDiv({ cls: "zen-ws-swatch", attr: { "aria-label": c } });
+			s.style.setProperty("--ws-color", c);
+			if (ap.accent?.toLowerCase() === c) s.addClass("is-selected");
+			s.onclick = () => pick(c);
+		}
+
+		const isCustom = !!ap.accent && !PRESET_COLORS.includes(ap.accent.toLowerCase());
+		const custom = el.createEl("label", { cls: "zen-ws-swatch mod-custom", attr: { "aria-label": "Custom color" } });
+		if (isCustom) { custom.addClass("is-selected"); custom.style.setProperty("--ws-color", ap.accent!); }
+		else setIcon(custom, "pipette");
+		const input = custom.createEl("input", { attr: { type: "color" } });
+		input.value = ap.accent || "#7c3aed";
+		input.addEventListener("change", () => pick(input.value));
+	}
+}
+
+// ---------- settings tab ----------
+
+class ZenSettingTab extends PluginSettingTab {
+	constructor(app: App, private plugin: ZenWorkspaces) {
+		super(app, plugin);
+	}
+
+	display() {
+		const c = this.containerEl;
+		const p = this.plugin;
+		const s = p.cfg;
+		c.empty();
+		c.addClass("zen-ws-settings");
+
+		// Workspaces list.
+		new Setting(c).setName("Workspaces").setHeading();
+		p.data.workspaces.forEach((ws, i) => {
+			const { count } = p.tabInfo(ws);
+			const cur = ws.id === p.data.activeId;
+			const row = new Setting(c).setName(ws.name).setDesc(`${count} tab${count === 1 ? "" : "s"}${cur ? " · current" : ""}`);
+			const chip = createDiv({ cls: "zen-ws-chip" });
+			if (ws.appearance?.accent) chip.style.setProperty("--ws-color", ws.appearance.accent);
+			renderIcon(chip, ws);
+			row.settingEl.prepend(chip);
+			row
+				.addExtraButton((b) => b.setIcon("arrow-up").setTooltip("Move up").setDisabled(i === 0)
+					.onClick(async () => { await p.moveWorkspace(ws, -1); this.display(); }))
+				.addExtraButton((b) => b.setIcon("arrow-down").setTooltip("Move down").setDisabled(i === p.data.workspaces.length - 1)
+					.onClick(async () => { await p.moveWorkspace(ws, 1); this.display(); }))
+				.addExtraButton((b) => b.setIcon("pencil").setTooltip("Edit").onClick(async () => { await p.editWorkspace(ws); this.display(); }))
+				.addExtraButton((b) => b.setIcon("trash").setTooltip("Delete").onClick(async () => { await p.deleteWorkspace(ws); this.display(); }));
+		});
+		new Setting(c).addButton((b) => b.setButtonText("New workspace").setCta().onClick(async () => {
+			await p.createWorkspace(false);
+			this.display();
+		}));
+
+		const toggle = (name: string, desc: string, key: keyof Settings) =>
+			new Setting(c).setName(name).setDesc(desc).addToggle((t) =>
+				t.setValue(s[key] as boolean).onChange(async (v) => {
+					(s as any)[key] = v;
+					await p.persist();
+					p.refresh();
+				})
 			);
 
-		new Setting(modal.contentEl).addButton((b) => b.setButtonText("Save").setCta().onClick(submit));
-		modal.onClose = () => { if (!done) resolve(null); };
-		modal.open();
-	});
+		new Setting(c).setName("Switcher").setHeading();
+		new Setting(c)
+			.setName("Location")
+			.setDesc("Where the workspace icons live.")
+			.addDropdown((d) => d
+				.addOption("ribbon", "Left ribbon (vertical)")
+				.addOption("sidebar", "Bottom of left sidebar")
+				.setValue(s.stripLocation)
+				.onChange(async (v) => { s.stripLocation = v as Settings["stripLocation"]; await p.persist(); p.refresh(); }));
+		toggle("Hover card", "Show a workspace's tabs when you hover its icon.", "hoverCard");
+
+		new Setting(c).setName("Switching").setHeading();
+		toggle("Show name on switch", "Briefly flash the workspace name in the middle of the screen.", "flashName");
+		toggle("Switch animation", "A quick slide/fade of the tab area so switching reads as moving.", "animate");
+
+		new Setting(c).setName("Color & theme").setHeading();
+		toggle("Tint tab bar", "Color the tab bar with the current workspace's color.", "tintTabs");
+		toggle("Use workspace color as accent", "Also recolor Obsidian's accent (links, buttons, checkboxes).", "colorAsAccent");
+		const def = p.data.defaultAppearance;
+		new Setting(c)
+			.setName("Default theme")
+			.setDesc(`Workspaces without their own theme use: ${def?.theme || "Obsidian default"} (${def?.mode === "moonstone" ? "light" : "dark"}).`)
+			.addButton((b) => b.setButtonText("Use current theme").onClick(async () => { await p.setDefaultThemeFromCurrent(); this.display(); }));
+
+		new Setting(c).setName("Backups").setHeading();
+		new Setting(c)
+			.setName("Automatic backups")
+			.setDesc(`Taken on startup, every 30 min while you work, and before deleting or restoring. The newest ${BACKUPS_KEPT} are kept.`)
+			.addButton((b) => b.setButtonText("Back up now").onClick(async () => {
+				p.captureCurrent();
+				await p.backup("manual");
+				new Notice("Workspaces backed up.");
+				this.display();
+			}));
+		const list = c.createDiv({ cls: "zen-ws-backups" });
+		p.listBackups().then((files) => {
+			if (files.length === 0) { list.createDiv({ cls: "setting-item-description", text: "No backups yet." }); return; }
+			for (const f of files.slice(0, 10)) {
+				new Setting(list).setName(backupLabel(f)).addButton((b) => b.setButtonText("Restore").onClick(async () => {
+					const ok = await confirmDialog(this.app, "Restore this backup?",
+						`Workspaces will be replaced with the ones from ${backupLabel(f)}. Your current state is backed up first.`, "Restore");
+					if (!ok) return;
+					await p.restoreBackup(f);
+					this.display();
+				}));
+			}
+			if (files.length > 10) list.createDiv({ cls: "setting-item-description", text: `…and ${files.length - 10} older (use the "Restore workspaces from backup…" command).` });
+		});
+	}
 }

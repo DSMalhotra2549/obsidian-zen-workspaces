@@ -24,6 +24,13 @@ switcher tab search (status-bar switcher, not Ctrl+O).
 Essentials, tab-bar tint / colored top line, background gradient, inactive color dot, strip-location toggle,
 Windows-Explorer (OS) file drops onto icons, home folders per workspace, per-workspace CSS snippets, workspace groups.
 
+### Ideas for later (suggested 2026-11-30, user parked them: "veering into over-engineering")
+Don't push these; only bring up if the user asks what's next.
+- Preload on hover: start building a not-yet-loaded workspace when the mouse rests on its icon, so the click is instant.
+- Warm-up after launch: quietly load the most recent workspaces a few seconds after startup (when idle).
+- Swipe to switch: scroll / trackpad horizontal swipe over the strip cycles workspaces (Zen-style).
+- Save position more often: light periodic capture of scroll/cursor (only when changed) for crash safety.
+
 ## Next steps (not started)
 ### Publish to community plugins
 1. Add MIT `LICENSE`.

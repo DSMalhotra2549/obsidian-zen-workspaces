@@ -28,8 +28,6 @@ var DEFAULT_SETTINGS = {
   flashName: true,
   animate: true,
   colorAsAccent: true,
-  background: true,
-  backgroundStrength: 10,
   duplicateWarning: true,
   perWorkspaceSidebars: true,
   trackTime: true
@@ -38,7 +36,6 @@ var defaultData = () => ({
   workspaces: [],
   activeId: null,
   settings: { ...DEFAULT_SETTINGS },
-  essentials: [],
   mru: []
 });
 var BACKUP_EVERY_MS = 30 * 60 * 1e3;
@@ -147,6 +144,9 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     const loaded = (_a = await this.loadData()) != null ? _a : {};
     this.data = Object.assign(defaultData(), loaded);
     this.data.settings = Object.assign({ ...DEFAULT_SETTINGS }, loaded.settings);
+    delete this.data.essentials;
+    delete this.data.settings.background;
+    delete this.data.settings.backgroundStrength;
     this.pruneTime();
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass("zen-ws-status", "mod-clickable");
@@ -177,10 +177,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
           this.autoSave();
         })
       );
-      this.registerEvent(this.app.workspace.on("file-open", (file) => {
-        this.updateEssentialHighlight();
-        this.checkDuplicate(file);
-      }));
+      this.registerEvent(this.app.workspace.on("file-open", (file) => this.checkDuplicate(file)));
       this.registerEvent(this.app.workspace.on("quit", () => this.captureCurrent()));
       this.registerInterval(window.setInterval(() => {
         var _a3;
@@ -190,17 +187,12 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     });
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onRename(file.path, oldPath)));
     this.registerEvent(this.app.vault.on("delete", (file) => this.onDelete(file.path)));
-    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
-      if (!(file instanceof import_obsidian.TFile)) return;
-      const has = this.data.essentials.includes(file.path);
-      menu.addItem((i) => i.setTitle(has ? "Remove from essentials" : "Add to essentials").setIcon("star").onClick(() => this.toggleEssential(file.path)));
-    }));
     const active = () => {
       this.lastActivity = Date.now();
     };
     for (const ev of ["keydown", "mousedown", "wheel", "mousemove"]) this.registerDomEvent(document, ev, active, { passive: true });
     this.registerDomEvent(document, "dragstart", (e) => {
-      var _a2, _b, _c, _d;
+      var _a2, _b, _c;
       this.draggedLeaf = null;
       this.draggedFile = null;
       const target = e.target;
@@ -214,13 +206,10 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
         if (file instanceof import_obsidian.TFile) this.draggedFile = file;
       }
-      if (this.draggedLeaf || this.draggedFile) (_d = this.stripEl) == null ? void 0 : _d.addClass("is-item-drag");
     }, { capture: true });
     this.registerDomEvent(document, "dragend", () => {
-      var _a2;
       this.draggedLeaf = null;
       this.draggedFile = null;
-      (_a2 = this.stripEl) == null ? void 0 : _a2.removeClass("is-item-drag");
     }, { capture: true });
     this.registerCommands();
   }
@@ -235,7 +224,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     (_c = this.flashEl) == null ? void 0 : _c.remove();
     this.hover.hide(true);
     this.recent.end();
-    document.body.removeClass("zen-ws-bg");
   }
   // ---------- core ----------
   current() {
@@ -615,11 +603,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         }
       }
     }
-    const ess = this.data.essentials.map((p) => fix(p));
-    if (ess.some((p, i) => p !== this.data.essentials[i])) {
-      this.data.essentials = ess;
-      changed = true;
-    }
     if (changed) {
       this.persist();
       this.render();
@@ -634,11 +617,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         return gone((_b = (_a = l.state) == null ? void 0 : _a.state) == null ? void 0 : _b.file);
       })) changed = true;
     }
-    const ess = this.data.essentials.filter((p) => !gone(p));
-    if (ess.length !== this.data.essentials.length) {
-      this.data.essentials = ess;
-      changed = true;
-    }
     if (changed) {
       this.persist();
       this.render();
@@ -647,7 +625,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   // ---------- duplicate warning ----------
   checkDuplicate(file) {
     if (!this.cfg.duplicateWarning || !file || this.switching || Date.now() < this.quietUntil) return;
-    if (this.data.essentials.includes(file.path)) return;
     if (this.lastWarned === file.path) return;
     const hits = [];
     for (const ws of this.visible()) {
@@ -682,40 +659,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         notice.hide();
       };
     }), 8e3);
-  }
-  // ---------- essentials ----------
-  async toggleEssential(path) {
-    const ess = this.data.essentials;
-    this.data.essentials = ess.includes(path) ? ess.filter((p) => p !== path) : [...ess, path];
-    await this.persist();
-    this.render();
-  }
-  async moveEssential(path, dir) {
-    const ess = this.data.essentials;
-    const i = ess.indexOf(path), j = i + dir;
-    if (i < 0 || j < 0 || j >= ess.length) return;
-    [ess[i], ess[j]] = [ess[j], ess[i]];
-    await this.persist();
-    this.render();
-  }
-  async openEssential(path) {
-    const file = this.app.vault.getAbstractFileByPath(path);
-    if (!(file instanceof import_obsidian.TFile)) {
-      new import_obsidian.Notice("That essential no longer exists.");
-      return;
-    }
-    let existing = null;
-    this.app.workspace.iterateRootLeaves((l) => {
-      var _a;
-      if (!existing && ((_a = l.getViewState().state) == null ? void 0 : _a.file) === path) existing = l;
-    });
-    if (existing) this.app.workspace.setActiveLeaf(existing, { focus: true });
-    else await this.app.workspace.getLeaf("tab").openFile(file);
-  }
-  updateEssentialHighlight() {
-    var _a, _b;
-    const path = (_a = this.app.workspace.getActiveFile()) == null ? void 0 : _a.path;
-    (_b = this.stripEl) == null ? void 0 : _b.querySelectorAll(".zen-ws-essential").forEach((el) => el.toggleClass("is-active", el.dataset.path === path));
   }
   // ---------- time tracking ----------
   tickTime() {
@@ -791,7 +734,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   applyColor(hex) {
     var _a;
     const hsl = hex ? hexToHsl(hex) : null;
-    document.body.toggleClass("zen-ws-bg", !!hsl && this.cfg.background);
     if (!hsl) {
       (_a = this.colorStyleEl) == null ? void 0 : _a.remove();
       this.colorStyleEl = null;
@@ -799,7 +741,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     }
     if (!this.colorStyleEl) this.colorStyleEl = document.head.createEl("style", { attr: { id: "zen-ws-color" } });
     const [h, s, l] = hsl;
-    let css = `body { --zen-ws-color: ${hex}; --zen-ws-bg-strength: ${this.cfg.backgroundStrength}%; }`;
+    let css = `body { --zen-ws-color: ${hex}; }`;
     if (this.cfg.colorAsAccent) {
       css += ` body { --accent-h: ${h} !important; --accent-s: ${s}% !important; --accent-l: ${l}% !important; }`;
     }
@@ -931,7 +873,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       strip2.addEventListener(
         "wheel",
         (e) => {
-          if (e.target.closest(".zen-ws-essentials")) return;
           e.preventDefault();
           if (Math.abs(e.deltaY) + Math.abs(e.deltaX) < 4) return;
           this.cycle((e.deltaY || e.deltaX) > 0 ? 1 : -1);
@@ -942,54 +883,11 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     }
     const strip = this.stripEl;
     strip.empty();
-    this.renderEssentials(strip, vertical);
     for (const ws of this.visible()) this.renderButton(strip, ws, vertical);
     const add = strip.createDiv({ cls: "zen-ws-btn zen-ws-add" });
     add.setAttr("aria-label", "New workspace");
     (0, import_obsidian.setIcon)(add, "plus");
     add.onclick = () => this.createWorkspace();
-  }
-  renderEssentials(strip, vertical) {
-    var _a;
-    const box = strip.createDiv({ cls: "zen-ws-essentials" });
-    if (this.data.essentials.length === 0) box.addClass("is-empty");
-    const hint = box.createDiv({ cls: "zen-ws-essentials-hint", attr: { "aria-label": "Drop here to add to essentials" } });
-    (0, import_obsidian.setIcon)(hint, "star");
-    const activePath = (_a = this.app.workspace.getActiveFile()) == null ? void 0 : _a.path;
-    for (const path of this.data.essentials) {
-      const name = basename(path);
-      const el = box.createDiv({ cls: "zen-ws-essential", attr: { "aria-label": name, "data-tooltip-position": vertical ? "right" : "top" } });
-      el.dataset.path = path;
-      if (path === activePath) el.addClass("is-active");
-      el.setText(initials(name));
-      el.onclick = () => this.openEssential(path);
-      el.oncontextmenu = (e) => {
-        const menu = new import_obsidian.Menu();
-        menu.addItem((i) => i.setTitle("Move up").setIcon("arrow-up").onClick(() => this.moveEssential(path, -1)));
-        menu.addItem((i) => i.setTitle("Move down").setIcon("arrow-down").onClick(() => this.moveEssential(path, 1)));
-        menu.addSeparator();
-        menu.addItem((i) => i.setTitle("Remove from essentials").setIcon("x").onClick(() => this.toggleEssential(path)));
-        menu.showAtMouseEvent(e);
-      };
-    }
-    box.addEventListener("dragover", (e) => {
-      if (!this.draggedLeaf && !this.draggedFile) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setDropEffect(e);
-      box.addClass("drop-into");
-    });
-    box.addEventListener("dragleave", () => box.removeClass("drop-into"));
-    box.addEventListener("drop", (e) => {
-      var _a2, _b, _c, _d;
-      const path = (_d = (_a2 = this.draggedFile) == null ? void 0 : _a2.path) != null ? _d : (_c = (_b = this.draggedLeaf) == null ? void 0 : _b.getViewState().state) == null ? void 0 : _c.file;
-      if (!path) return;
-      e.preventDefault();
-      e.stopPropagation();
-      box.removeClass("drop-into");
-      if (!this.data.essentials.includes(path)) this.toggleEssential(path);
-    });
-    strip.createDiv({ cls: "zen-ws-divider" });
   }
   renderButton(strip, ws, vertical) {
     var _a;
@@ -1136,16 +1034,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       }
     });
     this.addCommand({ id: "close-unpinned", name: "Close all unpinned tabs in this workspace", callback: () => this.closeUnpinned() });
-    this.addCommand({
-      id: "toggle-essential",
-      name: "Add / remove current note from essentials",
-      checkCallback: (checking) => {
-        const f = this.app.workspace.getActiveFile();
-        if (!f) return false;
-        if (!checking) this.toggleEssential(f.path);
-        return true;
-      }
-    });
     this.addCommand({
       id: "backup-now",
       name: "Back up workspaces now",
@@ -1680,7 +1568,7 @@ var WorkspaceEditModal = class extends import_obsidian.Modal {
     });
     this.gridEl = c.createDiv({ cls: "zen-ws-icon-grid" });
     this.renderGrid();
-    new import_obsidian.Setting(c).setName("Color").setDesc("Tints the icon and background, and (if enabled in settings) Obsidian's accent.");
+    new import_obsidian.Setting(c).setName("Color").setDesc("Tints the workspace icon and (if enabled in settings) Obsidian's accent.");
     this.swatchesEl = c.createDiv({ cls: "zen-ws-swatches" });
     this.renderSwatches();
     const def = this.plugin.data.defaultAppearance;
@@ -1846,14 +1734,6 @@ var ZenSettingTab = class extends import_obsidian.PluginSettingTab {
         }));
       }
     }
-    new import_obsidian.Setting(c).setName("Essentials").setHeading();
-    new import_obsidian.Setting(c).setDesc(`Notes pinned to the top of the strip in every workspace. Add one by dragging a tab or file onto the \u2605 area, from a file's right-click menu, or with the "Add / remove current note from essentials" command.`);
-    for (const path of p.data.essentials) {
-      new import_obsidian.Setting(c).setName(basename(path)).setDesc(path).addExtraButton((b) => b.setIcon("x").setTooltip("Remove").onClick(async () => {
-        await p.toggleEssential(path);
-        this.display();
-      }));
-    }
     const toggle = (name, desc, key) => new import_obsidian.Setting(c).setName(name).setDesc(desc).addToggle(
       (t) => t.setValue(s[key]).onChange(async (v) => {
         s[key] = v;
@@ -1870,12 +1750,6 @@ var ZenSettingTab = class extends import_obsidian.PluginSettingTab {
     toggle("Per-workspace sidebars", "Each workspace remembers which sidebar panels are showing, whether the sidebars are collapsed, and their width.", "perWorkspaceSidebars");
     new import_obsidian.Setting(c).setName("Color & theme").setHeading();
     toggle("Use workspace color as accent", "Also recolor Obsidian's accent (links, buttons, checkboxes).", "colorAsAccent");
-    toggle("Workspace background", "A faint gradient of the workspace color behind the ribbon and sidebars.", "background");
-    new import_obsidian.Setting(c).setName("Background strength").addSlider((sl) => sl.setLimits(3, 30, 1).setValue(s.backgroundStrength).setDynamicTooltip().onChange(async (v) => {
-      s.backgroundStrength = v;
-      await p.persist();
-      p.refresh();
-    }));
     const def = p.data.defaultAppearance;
     new import_obsidian.Setting(c).setName("Default theme").setDesc(`Workspaces without their own theme use: ${(def == null ? void 0 : def.theme) || "Obsidian default"} (${(def == null ? void 0 : def.mode) === "moonstone" ? "light" : "dark"}).`).addButton((b) => b.setButtonText("Use current theme").onClick(async () => {
       await p.setDefaultThemeFromCurrent();

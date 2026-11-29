@@ -137,7 +137,6 @@
   border: 1px solid var(--background-modifier-border);
   box-shadow: var(--shadow-l);
   pointer-events: none;
-  animation: zen-ws-pop 110ms ease-out;
 }
 .zen-ws-hover-head { display: flex; align-items: center; gap: 10px; }
 .zen-ws-hover-name { font-weight: 600; color: var(--text-normal); }
@@ -152,7 +151,6 @@
 }
 .zen-ws-hover-tabs li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 0; }
 .zen-ws-hover-tabs li::before { content: "·"; margin-right: 6px; color: var(--ws-color); }
-@keyframes zen-ws-pop { from { opacity: 0; transform: translateX(-4px); } to { opacity: 1; transform: none; } }
 
 /* --- name flash on switch --- */
 .zen-ws-flash {
@@ -189,7 +187,7 @@
 @keyframes zen-ws-enter-prev { from { opacity: 0.4; transform: translateY(-12px); } to { opacity: 1; transform: none; } }
 
 @media (prefers-reduced-motion: reduce) {
-  .zen-ws-enter-next, .zen-ws-enter-prev, .zen-ws-hover { animation: none; }
+  .zen-ws-enter-next, .zen-ws-enter-prev { animation: none; }
   .zen-ws-flash { animation-duration: 1ms; animation-delay: 700ms; }
 }
 

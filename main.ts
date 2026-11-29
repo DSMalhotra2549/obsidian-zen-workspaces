@@ -709,16 +709,14 @@ export default class ZenWorkspaces extends Plugin {
 
 class HoverCard {
 	private el: HTMLElement | null = null;
-	private timer = 0;
 	constructor(private plugin: ZenWorkspaces) {}
 
 	show(anchor: HTMLElement, ws: Workspace, vertical: boolean) {
 		this.hide();
-		this.timer = window.setTimeout(() => this.open(anchor, ws, vertical), 300);
+		this.open(anchor, ws, vertical);
 	}
 
 	hide() {
-		window.clearTimeout(this.timer);
 		this.el?.remove();
 		this.el = null;
 	}

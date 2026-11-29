@@ -724,15 +724,13 @@ var HoverCard = class {
   constructor(plugin) {
     this.plugin = plugin;
     this.el = null;
-    this.timer = 0;
   }
   show(anchor, ws, vertical) {
     this.hide();
-    this.timer = window.setTimeout(() => this.open(anchor, ws, vertical), 300);
+    this.open(anchor, ws, vertical);
   }
   hide() {
     var _a;
-    window.clearTimeout(this.timer);
     (_a = this.el) == null ? void 0 : _a.remove();
     this.el = null;
   }

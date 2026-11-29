@@ -24,12 +24,16 @@ __export(main_exports, {
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
 var DEFAULT_DATA = { workspaces: [], activeId: null };
+var BACKUP_EVERY_MS = 30 * 60 * 1e3;
+var BACKUPS_KEPT = 30;
 var rid = () => Math.random().toString(36).slice(2, 10);
 var ZenWorkspaces = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
     this.switching = false;
     this.stripEl = null;
+    this.accentStyleEl = null;
+    this.lastBackup = 0;
     this.autoSave = (0, import_obsidian.debounce)(
       () => {
         if (this.switching) return;
@@ -46,14 +50,17 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.statusEl.addClass("zen-ws-status", "mod-clickable");
     this.statusEl.onclick = () => new WorkspaceSuggest(this.app, this).open();
     this.app.workspace.onLayoutReady(async () => {
+      if (!this.data.defaultAppearance) this.data.defaultAppearance = this.readAppearance();
       if (this.data.workspaces.length === 0) {
         const ws = this.makeWorkspace("Main");
         this.data.workspaces.push(ws);
         this.data.activeId = ws.id;
         this.captureCurrent();
-        await this.persist();
       }
       if (!this.current()) this.data.activeId = this.data.workspaces[0].id;
+      await this.backup("startup");
+      await this.persist();
+      this.applyAppearance(this.current());
       this.render();
       this.registerEvent(
         this.app.workspace.on("layout-change", () => {
@@ -67,12 +74,13 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.registerCommands();
   }
   onunload() {
-    var _a;
+    var _a, _b;
     if (!this.switching && this.current()) {
       this.captureCurrent();
       this.saveData(this.data);
     }
     (_a = this.stripEl) == null ? void 0 : _a.remove();
+    (_b = this.accentStyleEl) == null ? void 0 : _b.remove();
   }
   // ---------- core ----------
   current() {
@@ -91,6 +99,21 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   }
   async persist() {
     await this.saveData(this.data);
+    if (Date.now() - this.lastBackup > BACKUP_EVERY_MS) await this.backup("auto");
+  }
+  /** Load a workspace's saved tabs into the main area (blank single tab if it has none yet). */
+  async applyLayout(target) {
+    const fresh = !target.main;
+    if (fresh) {
+      const blank = emptyMain();
+      target.main = blank.main;
+      target.active = blank.active;
+    }
+    const layout = this.app.workspace.getLayout();
+    layout.main = target.main;
+    if (target.active) layout.active = target.active;
+    await this.app.workspace.changeLayout(layout);
+    if (fresh) this.captureCurrent();
   }
   async switchTo(id) {
     if (this.switching || id === this.data.activeId) return;
@@ -102,17 +125,8 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       this.captureCurrent();
       this.data.activeId = id;
       this.render();
-      const fresh = !target.main;
-      if (fresh) {
-        const blank = emptyMain();
-        target.main = blank.main;
-        target.active = blank.active;
-      }
-      const layout = this.app.workspace.getLayout();
-      layout.main = target.main;
-      if (target.active) layout.active = target.active;
-      await this.app.workspace.changeLayout(layout);
-      if (fresh) this.captureCurrent();
+      this.applyAppearance(target);
+      await this.applyLayout(target);
       await this.persist();
     } catch (e) {
       console.error("Zen Workspaces: switch failed", e);
@@ -129,20 +143,24 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.switchTo(list[(i + dir + list.length) % list.length].id);
   }
   async createWorkspace(switchToIt = true) {
-    const res = await promptWorkspace(this.app, "New workspace", "", "");
+    const res = await promptWorkspace(this, "New workspace", { name: "", icon: "", appearance: {} });
     if (!res) return;
     const ws = this.makeWorkspace(res.name, res.icon);
+    ws.appearance = res.appearance;
     this.data.workspaces.push(ws);
     await this.persist();
     this.render();
     if (switchToIt) await this.switchTo(ws.id);
   }
   async editWorkspace(ws) {
-    const res = await promptWorkspace(this.app, "Edit workspace", ws.name, ws.icon);
+    var _a;
+    const res = await promptWorkspace(this, "Edit workspace", { name: ws.name, icon: ws.icon, appearance: (_a = ws.appearance) != null ? _a : {} });
     if (!res) return;
     ws.name = res.name;
     ws.icon = res.icon;
+    ws.appearance = res.appearance;
     await this.persist();
+    if (ws.id === this.data.activeId) this.applyAppearance(ws);
     this.render();
   }
   async deleteWorkspace(ws) {
@@ -150,6 +168,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       new import_obsidian.Notice("Can't delete the only workspace.");
       return;
     }
+    await this.backup("before-delete");
     if (ws.id === this.data.activeId) {
       const other = this.data.workspaces.find((w) => w.id !== ws.id);
       await this.switchTo(other.id);
@@ -194,6 +213,108 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     await this.persist();
     new import_obsidian.Notice(`Moved tab to "${target.name}"`);
   }
+  // ---------- appearance ----------
+  readAppearance() {
+    var _a, _b, _c;
+    const a = this.app;
+    return { theme: (_b = (_a = a.customCss) == null ? void 0 : _a.theme) != null ? _b : "", mode: (_c = a.vault.getConfig("theme")) != null ? _c : "obsidian" };
+  }
+  installedThemes() {
+    var _a, _b;
+    const themes = (_b = (_a = this.app.customCss) == null ? void 0 : _a.themes) != null ? _b : {};
+    return Object.keys(themes).sort((x, y) => x.localeCompare(y));
+  }
+  /** Apply a workspace's theme / light-dark mode / accent, falling back to the defaults. */
+  applyAppearance(ws) {
+    var _a, _b, _c, _d, _e, _f, _g, _h;
+    const a = this.app;
+    const def = (_a = this.data.defaultAppearance) != null ? _a : this.readAppearance();
+    const theme = (_c = (_b = ws.appearance) == null ? void 0 : _b.theme) != null ? _c : def.theme;
+    const mode = (_e = (_d = ws.appearance) == null ? void 0 : _d.mode) != null ? _e : def.mode;
+    const cur = this.readAppearance();
+    try {
+      if (theme !== cur.theme && ((_f = a.customCss) == null ? void 0 : _f.setTheme)) a.customCss.setTheme(theme);
+      if (mode !== cur.mode) {
+        if (typeof a.changeTheme === "function") a.changeTheme(mode);
+        else if (typeof a.setTheme === "function") a.setTheme(mode);
+        else {
+          a.vault.setConfig("theme", mode);
+          (_g = a.updateTheme) == null ? void 0 : _g.call(a);
+        }
+      }
+    } catch (e) {
+      console.error("Zen Workspaces: couldn't apply theme", e);
+    }
+    this.applyAccent((_h = ws.appearance) == null ? void 0 : _h.accent);
+  }
+  applyAccent(hex) {
+    var _a;
+    const hsl = hex ? hexToHsl(hex) : null;
+    if (!hsl) {
+      (_a = this.accentStyleEl) == null ? void 0 : _a.remove();
+      this.accentStyleEl = null;
+      return;
+    }
+    if (!this.accentStyleEl) this.accentStyleEl = document.head.createEl("style", { attr: { id: "zen-ws-accent" } });
+    const [h, s, l] = hsl;
+    this.accentStyleEl.textContent = `body { --accent-h: ${h} !important; --accent-s: ${s}% !important; --accent-l: ${l}% !important; }`;
+  }
+  // ---------- backups ----------
+  backupDir() {
+    return `${this.manifest.dir}/backups`;
+  }
+  /** Write a timestamped snapshot of all workspaces; keeps the newest BACKUPS_KEPT. Never throws. */
+  async backup(reason) {
+    try {
+      const ad = this.app.vault.adapter;
+      const dir = this.backupDir();
+      if (!await ad.exists(dir)) await ad.mkdir(dir);
+      await ad.write(`${dir}/${timestamp()}_${reason}.json`, JSON.stringify(this.data, null, 1));
+      this.lastBackup = Date.now();
+      const files = (await this.listBackups()).slice(BACKUPS_KEPT);
+      for (const f of files) await ad.remove(f);
+    } catch (e) {
+      console.error("Zen Workspaces: backup failed", e);
+    }
+  }
+  /** Backup file paths, newest first. */
+  async listBackups() {
+    const ad = this.app.vault.adapter;
+    const dir = this.backupDir();
+    if (!await ad.exists(dir)) return [];
+    const { files } = await ad.list(dir);
+    return files.filter((f) => f.endsWith(".json")).sort().reverse();
+  }
+  async restoreBackup(path) {
+    let parsed;
+    try {
+      parsed = JSON.parse(await this.app.vault.adapter.read(path));
+      if (!Array.isArray(parsed.workspaces) || parsed.workspaces.length === 0) throw new Error("no workspaces in file");
+    } catch (e) {
+      console.error("Zen Workspaces: bad backup", e);
+      new import_obsidian.Notice("That backup couldn't be read.");
+      return;
+    }
+    this.captureCurrent();
+    await this.backup("before-restore");
+    this.switching = true;
+    this.autoSave.cancel();
+    try {
+      this.data = Object.assign({}, DEFAULT_DATA, parsed);
+      if (!this.current()) this.data.activeId = this.data.workspaces[0].id;
+      const ws = this.current();
+      this.applyAppearance(ws);
+      await this.applyLayout(ws);
+      await this.saveData(this.data);
+      new import_obsidian.Notice(`Restored ${this.data.workspaces.length} workspace(s) from backup.`);
+    } catch (e) {
+      console.error("Zen Workspaces: restore failed", e);
+      new import_obsidian.Notice("Restore failed (see console). Your previous state was backed up first.");
+    } finally {
+      this.switching = false;
+      this.render();
+    }
+  }
   // ---------- UI ----------
   render() {
     const ws = this.current();
@@ -227,7 +348,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       btn.onclick = () => this.switchTo(ws.id);
       btn.oncontextmenu = (e) => {
         const menu = new import_obsidian.Menu();
-        menu.addItem((i) => i.setTitle("Edit name / icon").setIcon("pencil").onClick(() => this.editWorkspace(ws)));
+        menu.addItem((i) => i.setTitle("Edit name / icon / theme").setIcon("pencil").onClick(() => this.editWorkspace(ws)));
         menu.addItem((i) => i.setTitle("Move left").setIcon("arrow-left").onClick(() => this.moveWorkspace(ws, -1)));
         menu.addItem((i) => i.setTitle("Move right").setIcon("arrow-right").onClick(() => this.moveWorkspace(ws, 1)));
         menu.addSeparator();
@@ -247,7 +368,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.addCommand({ id: "new", name: "New workspace", callback: () => this.createWorkspace() });
     this.addCommand({
       id: "edit",
-      name: "Rename current workspace",
+      name: "Edit current workspace (name / icon / theme)",
       callback: () => {
         const ws = this.current();
         if (ws) this.editWorkspace(ws);
@@ -265,6 +386,36 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       id: "move-tab",
       name: "Move current tab to workspace\u2026",
       callback: () => new WorkspaceSuggest(this.app, this, (ws) => this.moveActiveTabTo(ws)).open()
+    });
+    this.addCommand({
+      id: "backup-now",
+      name: "Back up workspaces now",
+      callback: async () => {
+        this.captureCurrent();
+        await this.backup("manual");
+        new import_obsidian.Notice("Workspaces backed up.");
+      }
+    });
+    this.addCommand({
+      id: "restore",
+      name: "Restore workspaces from backup\u2026",
+      callback: async () => {
+        const files = await this.listBackups();
+        if (files.length === 0) {
+          new import_obsidian.Notice("No backups yet.");
+          return;
+        }
+        new BackupSuggest(this.app, files, (f) => this.restoreBackup(f)).open();
+      }
+    });
+    this.addCommand({
+      id: "set-default-theme",
+      name: "Use current Obsidian theme as the default for workspaces",
+      callback: async () => {
+        this.data.defaultAppearance = this.readAppearance();
+        await this.persist();
+        new import_obsidian.Notice(`Default theme set to "${this.data.defaultAppearance.theme || "Default"}".`);
+      }
     });
     for (let n = 1; n <= 9; n++) {
       this.addCommand({
@@ -302,6 +453,27 @@ function findFirstTabs(node) {
   }
   return null;
 }
+function timestamp() {
+  const d = /* @__PURE__ */ new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+}
+function hexToHsl(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  let h = 0, s = 0;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    h = max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    h *= 60;
+  }
+  return [Math.round(h), Math.round(s * 100), Math.round(l * 100)];
+}
 function renderIcon(el, ws) {
   if (ws.icon) {
     (0, import_obsidian.setIcon)(el, ws.icon);
@@ -332,8 +504,30 @@ var WorkspaceSuggest = class extends import_obsidian.SuggestModal {
     else this.plugin.switchTo(ws.id);
   }
 };
-function promptWorkspace(app, title, name, icon) {
+var BackupSuggest = class extends import_obsidian.SuggestModal {
+  constructor(app, files, onPick) {
+    super(app);
+    this.files = files;
+    this.onPick = onPick;
+    this.setPlaceholder("Pick a backup to restore (your current state is backed up first)\u2026");
+  }
+  getSuggestions(q) {
+    return this.files.filter((f) => f.toLowerCase().includes(q.toLowerCase()));
+  }
+  renderSuggestion(f, el) {
+    const m = /(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d)_(.+)\.json$/.exec(f);
+    el.setText(m ? `${m[1]} ${m[2]}:${m[3]}:${m[4]} \xB7 ${m[5]}` : f.split("/").pop());
+  }
+  onChooseSuggestion(f) {
+    this.onPick(f);
+  }
+};
+var KEEP = "__default__";
+function promptWorkspace(plugin, title, init) {
   return new Promise((resolve) => {
+    const app = plugin.app;
+    let { name, icon } = init;
+    const ap = { ...init.appearance };
     const modal = new import_obsidian.Modal(app);
     let done = false;
     const submit = () => {
@@ -342,23 +536,57 @@ function promptWorkspace(app, title, name, icon) {
         return;
       }
       done = true;
-      resolve({ name: name.trim(), icon: icon.trim() });
+      const clean = {};
+      if (ap.theme !== void 0) clean.theme = ap.theme;
+      if (ap.mode) clean.mode = ap.mode;
+      if (ap.accent) clean.accent = ap.accent;
+      resolve({ name: name.trim(), icon: icon.trim(), appearance: clean });
       modal.close();
     };
+    const onEnter = (el) => el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submit();
+    });
     modal.titleEl.setText(title);
     new import_obsidian.Setting(modal.contentEl).setName("Name").addText((t) => {
       t.setValue(name).onChange((v) => name = v);
-      t.inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") submit();
-      });
+      onEnter(t.inputEl);
       setTimeout(() => t.inputEl.focus(), 0);
     });
     new import_obsidian.Setting(modal.contentEl).setName("Icon").setDesc("Optional. A Lucide icon name (e.g. briefcase, book, flask-conical) or an emoji.").addText((t) => {
       t.setValue(icon).onChange((v) => icon = v);
-      t.inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") submit();
-      });
+      onEnter(t.inputEl);
     });
+    const def = plugin.data.defaultAppearance;
+    new import_obsidian.Setting(modal.contentEl).setName("Theme").setDesc("Switches when you enter this workspace.").addDropdown((d) => {
+      d.addOption(KEEP, `Use default (${(def == null ? void 0 : def.theme) || "Default"})`);
+      d.addOption("", "Obsidian default");
+      for (const t of plugin.installedThemes()) d.addOption(t, t);
+      d.setValue(ap.theme === void 0 ? KEEP : ap.theme);
+      d.onChange((v) => ap.theme = v === KEEP ? void 0 : v);
+    });
+    new import_obsidian.Setting(modal.contentEl).setName("Light / dark").addDropdown((d) => {
+      var _a;
+      d.addOption("", `Use default (${(def == null ? void 0 : def.mode) === "moonstone" ? "light" : "dark"})`);
+      d.addOption("obsidian", "Dark");
+      d.addOption("moonstone", "Light");
+      d.setValue((_a = ap.mode) != null ? _a : "");
+      d.onChange((v) => ap.mode = v || void 0);
+    });
+    const accent = new import_obsidian.Setting(modal.contentEl).setName("Accent color");
+    const setDesc = () => accent.setDesc(ap.accent ? ap.accent : "Using the theme's accent.");
+    setDesc();
+    accent.addColorPicker((c) => {
+      c.setValue(ap.accent || "#7c3aed");
+      c.onChange((v) => {
+        ap.accent = v;
+        setDesc();
+      });
+    }).addExtraButton(
+      (b) => b.setIcon("rotate-ccw").setTooltip("Use theme accent").onClick(() => {
+        ap.accent = void 0;
+        setDesc();
+      })
+    );
     new import_obsidian.Setting(modal.contentEl).addButton((b) => b.setButtonText("Save").setCta().onClick(submit));
     modal.onClose = () => {
       if (!done) resolve(null);

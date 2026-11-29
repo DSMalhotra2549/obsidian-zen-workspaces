@@ -1,4 +1,4 @@
-import { App, Menu, Modal, Notice, Plugin, Setting, SuggestModal, WorkspaceLeaf, debounce, setIcon } from "obsidian";
+import { App, Menu, Modal, Notice, Plugin, Setting, SuggestModal, debounce, setIcon } from "obsidian";
 
 interface Workspace {
 	id: string;
@@ -107,15 +107,17 @@ export default class ZenWorkspaces extends Plugin {
 			this.data.activeId = id;
 			this.render();
 
-			if (target.main) {
-				const layout = this.app.workspace.getLayout();
-				layout.main = target.main;
-				if (target.active) layout.active = target.active;
-				await this.app.workspace.changeLayout(layout);
-			} else {
-				this.clearMain();
-				this.captureCurrent();
+			const fresh = !target.main;
+			if (fresh) {
+				const blank = emptyMain();
+				target.main = blank.main;
+				target.active = blank.active;
 			}
+			const layout = this.app.workspace.getLayout();
+			layout.main = target.main;
+			if (target.active) layout.active = target.active;
+			await this.app.workspace.changeLayout(layout);
+			if (fresh) this.captureCurrent();
 			await this.persist();
 		} catch (e) {
 			console.error("Zen Workspaces: switch failed", e);
@@ -124,15 +126,6 @@ export default class ZenWorkspaces extends Plugin {
 			this.switching = false;
 			this.render();
 		}
-	}
-
-	private clearMain() {
-		const leaves: WorkspaceLeaf[] = [];
-		this.app.workspace.iterateRootLeaves((l) => leaves.push(l));
-		for (const l of leaves) l.detach();
-		let remaining = 0;
-		this.app.workspace.iterateRootLeaves(() => remaining++);
-		if (remaining === 0) this.app.workspace.getLeaf(true);
 	}
 
 	cycle(dir: 1 | -1) {
@@ -294,6 +287,22 @@ export default class ZenWorkspaces extends Plugin {
 }
 
 // ---------- helpers ----------
+
+/** A main-area layout with a single empty tab. */
+function emptyMain(): { main: any; active: string } {
+	const leafId = rid();
+	return {
+		main: {
+			id: rid(),
+			type: "split",
+			direction: "vertical",
+			children: [
+				{ id: rid(), type: "tabs", children: [{ id: leafId, type: "leaf", state: { type: "empty", state: {} } }] },
+			],
+		},
+		active: leafId,
+	};
+}
 
 function findFirstTabs(node: any): any | null {
 	if (!node) return null;

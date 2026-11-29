@@ -30,12 +30,14 @@ var DEFAULT_SETTINGS = {
   animate: true,
   perWorkspaceSidebars: true,
   colorAsAccent: true,
-  trackTime: true
+  trackTime: true,
+  keepLoaded: 3
 };
 var defaultData = () => ({ workspaces: [], activeId: null, settings: { ...DEFAULT_SETTINGS }, mru: [] });
 var BACKUP_EVERY_MS = 30 * 6e4;
 var BACKUPS_KEPT = 30;
 var CLOSED_KEPT = 10;
+var AUTOSAVE_DELAY_MS = 1500;
 var TIME_TICK_S = 30;
 var TIME_SAVE_EVERY_MS = 5 * 6e4;
 var IDLE_AFTER_MS = 3 * 6e4;
@@ -126,11 +128,19 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     // time tracking
     this.lastActivity = Date.now();
     this.lastSave = Date.now();
+    // saving
+    /** JSON of what's on disk, so unchanged data isn't rewritten (fewer Google Drive uploads / conflicts). */
+    this.lastWritten = "";
+    // instant switching
+    /** Detached, still-loaded main areas of other workspaces (workspace id → root split), oldest first. */
+    this.loaded = /* @__PURE__ */ new Map();
+    // scroll / cursor restore for tabs that load later (background tabs are deferred)
+    this.pendingEState = /* @__PURE__ */ new Map();
     this.autoSave = (0, import_obsidian.debounce)(() => {
       if (this.switching) return;
       this.captureCurrent();
       this.persist();
-    }, 400, true);
+    }, AUTOSAVE_DELAY_MS, true);
   }
   get cfg() {
     return this.data.settings;
@@ -163,16 +173,20 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       this.snapshot = this.takeSnapshot();
       this.quietUntil = Date.now() + 1500;
       this.render();
+      this.restoreEState(this.current());
       this.registerEvent(this.app.workspace.on("layout-change", () => {
         var _a3;
         if (!((_a3 = this.stripEl) == null ? void 0 : _a3.isConnected)) this.render();
         this.trackClosed();
         this.autoSave();
       }));
+      this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => this.applyPendingEState(leaf)));
       this.registerEvent(this.app.workspace.on("file-open", (file) => this.checkDuplicate(file)));
       this.registerEvent(this.app.workspace.on("quit", () => {
+        if (this.switching) return;
+        this.autoSave.cancel();
         this.captureCurrent();
-        this.saveData(this.data);
+        this.saveNow();
       }));
       this.registerInterval(window.setInterval(() => {
         var _a3;
@@ -211,10 +225,12 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   }
   onunload() {
     var _a, _b, _c;
+    this.autoSave.cancel();
     if (!this.switching && this.current()) {
       this.captureCurrent();
-      this.saveData(this.data);
+      this.saveNow();
     }
+    this.unloadAll();
     (_a = this.stripEl) == null ? void 0 : _a.remove();
     (_b = this.accentStyleEl) == null ? void 0 : _b.remove();
     (_c = this.flashEl) == null ? void 0 : _c.remove();
@@ -252,7 +268,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   }
   /** Save the live layout (and sidebars) into the current workspace. */
   captureCurrent() {
-    var _a;
+    var _a, _b;
     const ws = this.current();
     if (!ws) return;
     const layout = this.app.workspace.getLayout();
@@ -261,11 +277,82 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     if (this.cfg.perWorkspaceSidebars) {
       ws.sidebars = { left: sideState(this.app.workspace.leftSplit), right: sideState(this.app.workspace.rightSplit) };
     }
+    ws.eState = this.readEState((_b = ws.eState) != null ? _b : {});
   }
+  /** Write data.json, but only if something actually changed. */
   async persist() {
-    await this.saveData(this.data);
+    const json = JSON.stringify(this.data);
+    if (json !== this.lastWritten) {
+      await this.saveData(this.data);
+      this.lastWritten = json;
+    }
     this.lastSave = Date.now();
     if (Date.now() - this.lastBackup > BACKUP_EVERY_MS) await this.backup("auto");
+  }
+  /**
+   * Write data.json synchronously, for quit / unload, where an async save can be cut off.
+   * Falls back to the normal async save if the file system isn't reachable.
+   */
+  saveNow() {
+    var _a, _b, _c;
+    const json = JSON.stringify(this.data);
+    if (json === this.lastWritten) return;
+    try {
+      const full = (_b = (_a = this.app.vault.adapter).getFullPath) == null ? void 0 : _b.call(_a, `${this.manifest.dir}/data.json`);
+      const fs = (_c = window.require) == null ? void 0 : _c.call(window, "fs");
+      if (full && fs) {
+        fs.writeFileSync(full, JSON.stringify(this.data, null, 2));
+        this.lastWritten = json;
+        return;
+      }
+    } catch (e) {
+      console.error("Zen Workspaces: quick save failed, falling back", e);
+    }
+    void this.saveData(this.data);
+  }
+  // ============================================================
+  // Scroll / cursor position per tab
+  // ============================================================
+  /** Read each live tab's scroll/cursor. Tabs that haven't loaded yet keep what was saved before. */
+  readEState(prev) {
+    const out = {};
+    this.app.workspace.iterateRootLeaves((leaf) => {
+      const id = leaf.id;
+      if (leaf.isDeferred) {
+        if (prev[id]) out[id] = prev[id];
+        return;
+      }
+      try {
+        const s = leaf.getEphemeralState();
+        if (s && Object.keys(s).length) out[id] = JSON.parse(JSON.stringify(s));
+      } catch (e) {
+      }
+    });
+    return out;
+  }
+  /** Put tabs back where they were. Background tabs get theirs when they're first shown. */
+  restoreEState(ws) {
+    var _a;
+    const saved = (_a = ws.eState) != null ? _a : {};
+    this.app.workspace.iterateRootLeaves((leaf) => {
+      const s = saved[leaf.id];
+      if (!s) return;
+      if (leaf.isDeferred) this.pendingEState.set(leaf.id, s);
+      else setEState(leaf, s);
+    });
+  }
+  async applyPendingEState(leaf) {
+    var _a;
+    const id = leaf == null ? void 0 : leaf.id;
+    if (!leaf || !this.pendingEState.has(id)) return;
+    const s = this.pendingEState.get(id);
+    this.pendingEState.delete(id);
+    try {
+      await ((_a = leaf.loadIfDeferred) == null ? void 0 : _a.call(leaf));
+    } catch (e) {
+      return;
+    }
+    setEState(leaf, s);
   }
   /** Tabs of a workspace (read live for the current one). */
   tabInfo(ws) {
@@ -308,10 +395,11 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.quietUntil = Date.now() + 1e3;
     try {
       this.captureCurrent();
+      const prevId = this.data.activeId;
       this.data.activeId = id;
       this.touchMru(id);
       this.render();
-      await this.enter(target);
+      await this.enter(target, prevId);
       if (this.cfg.animate) this.animateMain(dir);
       if (this.cfg.flashName) this.flash(target);
       await this.persist();
@@ -324,16 +412,29 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       this.render();
     }
   }
-  /** Apply a workspace's appearance, tabs and sidebars. */
-  async enter(ws) {
+  /**
+   * Apply a workspace's appearance, tabs and sidebars.
+   * `leavingId` is the workspace being left; its tabs may stay loaded in the background.
+   */
+  async enter(ws, leavingId = null) {
     this.applyAppearance(ws);
     const fresh = !ws.main;
     if (fresh) Object.assign(ws, emptyMain());
-    const layout = this.app.workspace.getLayout();
-    layout.main = ws.main;
-    if (ws.active) layout.active = ws.active;
-    await this.app.workspace.changeLayout(layout);
+    const wasLoaded = this.loaded.has(ws.id);
+    let swapped = false;
+    try {
+      swapped = await this.swapMain(ws, leavingId);
+    } catch (e) {
+      console.error("Zen Workspaces: fast switch failed, doing a full reload", e);
+    }
+    if (!swapped) {
+      const layout = this.app.workspace.getLayout();
+      layout.main = ws.main;
+      if (ws.active) layout.active = ws.active;
+      await this.app.workspace.changeLayout(layout);
+    }
     if (fresh) this.captureCurrent();
+    if (!wasLoaded || !swapped) this.restoreEState(ws);
     if (this.cfg.perWorkspaceSidebars && ws.sidebars) {
       try {
         applySideState(this.app.workspace.leftSplit, ws.sidebars.left);
@@ -342,6 +443,71 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         console.error("Zen Workspaces: couldn't restore sidebars", e);
       }
     }
+  }
+  /**
+   * Replace only the main tab area, leaving the sidebars (file explorer etc.) alone, which is much
+   * faster than changeLayout. Mirrors what Obsidian's setLayout does for the main area.
+   * The outgoing area is kept loaded (detached from the page) if `keepId` is set and the setting allows.
+   * Returns false, having changed nothing, if Obsidian's internals don't look as expected.
+   */
+  async swapMain(ws, keepId) {
+    var _a, _b, _c, _d, _e;
+    const w = this.app.workspace;
+    const old = w.rootSplit;
+    if (typeof w.deserializeLayout !== "function" || !((_a = old == null ? void 0 : old.containerEl) == null ? void 0 : _a.parentElement)) return false;
+    let next = this.loaded.get(ws.id);
+    if (!next) {
+      next = await w.deserializeLayout(structuredClone(ws.main), "root");
+      if (!(next == null ? void 0 : next.containerEl)) return false;
+      if (next.direction !== "vertical") {
+        (_b = next.setDirection) == null ? void 0 : _b.call(next, "vertical");
+        (_c = next.recomputeChildrenDimensions) == null ? void 0 : _c.call(next);
+      }
+    }
+    this.loaded.delete(ws.id);
+    old.containerEl.replaceWith(next.containerEl);
+    w.rootSplit = next;
+    let leaf = ws.active ? this.app.workspace.getLeafById(ws.active) : null;
+    if (!leaf || leaf.getRoot() !== next) leaf = this.app.workspace.getMostRecentLeaf(next);
+    if (leaf) this.app.workspace.setActiveLeaf(leaf, { focus: true });
+    const loads = [];
+    this.app.workspace.iterateRootLeaves((l) => {
+      var _a2, _b2;
+      if ((_a2 = l.isVisible) == null ? void 0 : _a2.call(l)) loads.push(Promise.resolve((_b2 = l.loadIfDeferred) == null ? void 0 : _b2.call(l)).catch((e) => console.error("Zen Workspaces: tab failed to load", e)));
+    });
+    await Promise.all(loads);
+    (_d = next.recomputeChildrenDimensions) == null ? void 0 : _d.call(next);
+    if (keepId && keepId !== ws.id && this.cfg.keepLoaded > 0) {
+      this.loaded.set(keepId, old);
+      this.trimCache();
+    } else {
+      void unloadRoot(old);
+    }
+    if (typeof w.onLayoutChange === "function") w.onLayoutChange();
+    else this.app.workspace.trigger("layout-change");
+    (_e = w.requestActiveLeafEvents) == null ? void 0 : _e.call(w);
+    this.app.workspace.trigger("resize");
+    return true;
+  }
+  /** Unload background workspaces beyond the "keep loaded" limit, least recently used first. */
+  trimCache() {
+    while (this.loaded.size > this.cfg.keepLoaded) {
+      const [id, root] = this.loaded.entries().next().value;
+      this.loaded.delete(id);
+      void unloadRoot(root);
+    }
+  }
+  /** Forget a background workspace's loaded tabs (its saved layout was changed directly). */
+  evict(id) {
+    const root = this.loaded.get(id);
+    if (!root) return;
+    this.loaded.delete(id);
+    void unloadRoot(root);
+  }
+  unloadAll() {
+    for (const root of this.loaded.values()) void unloadRoot(root);
+    this.loaded.clear();
+    this.pendingEState.clear();
   }
   /** Switch to a workspace and focus one of its tabs. */
   async jumpToTab(ws, leafId) {
@@ -424,6 +590,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     if (!ok) return false;
     await this.backup("before-delete");
     if (!await this.leave(ws)) return false;
+    this.evict(ws.id);
     this.data.workspaces = this.data.workspaces.filter((w) => w.id !== ws.id);
     this.data.mru = this.data.mru.filter((id) => id !== ws.id);
     await this.persist();
@@ -437,6 +604,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
         return;
       }
       if (!await this.leave(ws)) return;
+      this.evict(ws.id);
     }
     ws.archived = archived || void 0;
     await this.persist();
@@ -470,6 +638,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   /** Append a tab (view state) to a workspace's saved layout and select it. Returns the new leaf id. */
   addTabTo(target, state) {
     var _a;
+    this.evict(target.id);
     (_a = target.main) != null ? _a : target.main = emptyMain().main;
     const tabs = findFirstTabs(target.main);
     tabs.children = tabs.children.filter((c) => {
@@ -608,7 +777,10 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       if (ws.id !== this.data.activeId && removeLeaves(ws, (l) => {
         var _a, _b;
         return gone((_b = (_a = l.state) == null ? void 0 : _a.state) == null ? void 0 : _b.file);
-      })) changed = true;
+      })) {
+        this.evict(ws.id);
+        changed = true;
+      }
     }
     if (changed) {
       this.persist();
@@ -819,6 +991,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.autoSave.cancel();
     this.quietUntil = Date.now() + 1500;
     try {
+      this.unloadAll();
       this.data = Object.assign(defaultData(), parsed, { settings: this.data.settings });
       if (!this.current() || this.current().archived) this.data.activeId = (_b = (_a = this.visible()[0]) == null ? void 0 : _a.id) != null ? _b : this.data.workspaces[0].id;
       await this.enter(this.current());
@@ -1389,6 +1562,11 @@ var ZenSettingTab = class extends import_obsidian.PluginSettingTab {
     toggle("Show name on switch", "Briefly flash the workspace name in the middle of the screen.", "flashName");
     toggle("Switch animation", "A quick slide/fade of the tab area so switching reads as moving.", "animate");
     toggle("Per-workspace sidebars", "Each workspace remembers which sidebar panels are showing, whether the sidebars are collapsed, and their width.", "perWorkspaceSidebars");
+    new import_obsidian.Setting(c).setName("Keep workspaces loaded").setDesc("How many recently used workspaces stay loaded in the background, so switching back is instant and keeps undo history. Higher uses more memory. 0 = reload tabs on every switch.").addSlider((sl) => sl.setLimits(0, 8, 1).setValue(s.keepLoaded).setDynamicTooltip().onChange(async (v) => {
+      s.keepLoaded = v;
+      p.trimCache();
+      await p.persist();
+    }));
     new import_obsidian.Setting(c).setName("Appearance").setHeading();
     toggle("Use workspace color as accent", "Also recolor Obsidian's accent (links, buttons, checkboxes).", "colorAsAccent");
     const def = p.data.defaultAppearance;
@@ -1534,6 +1712,34 @@ function applySideState(split, st) {
     if (st.collapsed) (_b = split.collapse) == null ? void 0 : _b.call(split);
     else (_c = split.expand) == null ? void 0 : _c.call(split);
   }
+}
+function leavesUnder(node, out = []) {
+  var _a;
+  if (node instanceof import_obsidian.WorkspaceLeaf) out.push(node);
+  else for (const c of (_a = node == null ? void 0 : node.children) != null ? _a : []) leavesUnder(c, out);
+  return out;
+}
+async function unloadRoot(root) {
+  var _a, _b, _c, _d;
+  try {
+    await Promise.all(leavesUnder(root).map((l) => {
+      var _a2;
+      return Promise.resolve((_a2 = l.open) == null ? void 0 : _a2.call(l, null)).catch(() => {
+      });
+    }));
+    (_b = (_a = root.component) == null ? void 0 : _a.unload) == null ? void 0 : _b.call(_a);
+  } catch (e) {
+    console.error("Zen Workspaces: couldn't unload background workspace", e);
+  }
+  (_d = (_c = root.containerEl) == null ? void 0 : _c.remove) == null ? void 0 : _d.call(_c);
+}
+function setEState(leaf, s) {
+  window.requestAnimationFrame(() => {
+    try {
+      leaf.setEphemeralState(s);
+    } catch (e) {
+    }
+  });
 }
 function setDropEffect(e) {
   if (!e.dataTransfer) return;

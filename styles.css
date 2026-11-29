@@ -1,0 +1,30 @@
+.zen-ws-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--background-modifier-border);
+  overflow-x: auto;
+  user-select: none;
+}
+.zen-ws-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 80ms, background-color 80ms;
+}
+.zen-ws-btn:hover { opacity: 1; background-color: var(--background-modifier-hover); }
+.zen-ws-btn.is-active { opacity: 1; color: var(--text-normal); background-color: var(--background-modifier-active-hover); }
+.zen-ws-btn svg { width: 16px; height: 16px; }
+.zen-ws-add { opacity: 0.4; }
+.zen-ws-status { cursor: pointer; }

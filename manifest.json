@@ -1,9 +1,9 @@
 {
   "id": "zen-workspaces",
   "name": "Zen Workspaces",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minAppVersion": "1.5.0",
   "description": "Live, auto-saving tab sets you switch between instantly, like Zen browser workspaces.",
   "author": "kapil",
-  "isDesktopOnly": false
+  "isDesktopOnly": true
 }

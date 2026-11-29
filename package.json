@@ -1,6 +1,6 @@
 {
   "name": "obsidian-zen-workspaces",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zen-browser-style workspaces for Obsidian: live, auto-saving tab sets you switch between instantly.",
   "main": "main.js",
   "scripts": {

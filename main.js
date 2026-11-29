@@ -318,6 +318,10 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     const out = {};
     this.app.workspace.iterateRootLeaves((leaf) => {
       const id = leaf.id;
+      if (this.pendingEState.has(id)) {
+        out[id] = this.pendingEState.get(id);
+        return;
+      }
       if (leaf.isDeferred) {
         if (prev[id]) out[id] = prev[id];
         return;
@@ -337,7 +341,8 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.app.workspace.iterateRootLeaves((leaf) => {
       const s = saved[leaf.id];
       if (!s) return;
-      if (leaf.isDeferred) this.pendingEState.set(leaf.id, s);
+      const l = leaf;
+      if (l.isDeferred || l.isVisible && !l.isVisible()) this.pendingEState.set(l.id, s);
       else setEState(leaf, s);
     });
   }
@@ -420,7 +425,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.applyAppearance(ws);
     const fresh = !ws.main;
     if (fresh) Object.assign(ws, emptyMain());
-    const wasLoaded = this.loaded.has(ws.id);
     let swapped = false;
     try {
       swapped = await this.swapMain(ws, leavingId);
@@ -434,7 +438,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       await this.app.workspace.changeLayout(layout);
     }
     if (fresh) this.captureCurrent();
-    if (!wasLoaded || !swapped) this.restoreEState(ws);
+    this.restoreEState(ws);
     if (this.cfg.perWorkspaceSidebars && ws.sidebars) {
       try {
         applySideState(this.app.workspace.leftSplit, ws.sidebars.left);
@@ -1734,12 +1738,14 @@ async function unloadRoot(root) {
   (_d = (_c = root.containerEl) == null ? void 0 : _c.remove) == null ? void 0 : _d.call(_c);
 }
 function setEState(leaf, s) {
-  window.requestAnimationFrame(() => {
+  const apply = () => {
     try {
       leaf.setEphemeralState(s);
     } catch (e) {
     }
-  });
+  };
+  window.requestAnimationFrame(apply);
+  window.setTimeout(apply, 150);
 }
 function setDropEffect(e) {
   if (!e.dataTransfer) return;

@@ -351,6 +351,11 @@ export default class ZenWorkspaces extends Plugin {
 		const out: Record<string, any> = {};
 		this.app.workspace.iterateRootLeaves((leaf) => {
 			const id = (leaf as any).id as string;
+			// Not shown since it was restored: what's waiting is more accurate than the live view.
+			if (this.pendingEState.has(id)) {
+				out[id] = this.pendingEState.get(id);
+				return;
+			}
 			if ((leaf as any).isDeferred) {
 				if (prev[id]) out[id] = prev[id];
 				return;
@@ -369,7 +374,9 @@ export default class ZenWorkspaces extends Plugin {
 		this.app.workspace.iterateRootLeaves((leaf) => {
 			const s = saved[(leaf as any).id];
 			if (!s) return;
-			if ((leaf as any).isDeferred) this.pendingEState.set((leaf as any).id, s);
+			// Hidden tabs (background tab in a group, or not loaded yet) get theirs when first shown.
+			const l = leaf as any;
+			if (l.isDeferred || (l.isVisible && !l.isVisible())) this.pendingEState.set(l.id, s);
 			else setEState(leaf, s);
 		});
 	}
@@ -448,7 +455,6 @@ export default class ZenWorkspaces extends Plugin {
 		this.applyAppearance(ws);
 		const fresh = !ws.main;
 		if (fresh) Object.assign(ws, emptyMain());
-		const wasLoaded = this.loaded.has(ws.id);
 		let swapped = false;
 		try {
 			swapped = await this.swapMain(ws, leavingId);
@@ -463,7 +469,9 @@ export default class ZenWorkspaces extends Plugin {
 			await this.app.workspace.changeLayout(layout);
 		}
 		if (fresh) this.captureCurrent();
-		if (!wasLoaded || !swapped) this.restoreEState(ws);
+		// Always restore: even a still-loaded workspace loses its scroll position when its
+		// tabs are taken off the page and put back.
+		this.restoreEState(ws);
 		if (this.cfg.perWorkspaceSidebars && ws.sidebars) {
 			try {
 				applySideState(this.app.workspace.leftSplit, ws.sidebars.left);
@@ -1850,11 +1858,14 @@ async function unloadRoot(root: any) {
 	root.containerEl?.remove?.();
 }
 
-/** Apply scroll/cursor once the view has rendered. */
+/**
+ * Apply scroll/cursor once the view has rendered, then once more shortly after,
+ * because the editor can re-measure (and jump back to the top) right after being put back on the page.
+ */
 function setEState(leaf: WorkspaceLeaf, s: any) {
-	window.requestAnimationFrame(() => {
-		try { leaf.setEphemeralState(s); } catch { /* ignore */ }
-	});
+	const apply = () => { try { leaf.setEphemeralState(s); } catch { /* ignore */ } };
+	window.requestAnimationFrame(apply);
+	window.setTimeout(apply, 150);
 }
 
 /** Explorer drags only allow copy/link, tab drags allow move; a drop is refused unless dropEffect is allowed. */

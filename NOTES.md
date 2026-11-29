@@ -1,7 +1,7 @@
 # Zen Workspaces: working notes (as of 2026-11-30)
 
 ## Status
-- v0.2.0, all code committed on `main` and pushed to https://github.com/DSMalhotra2549/obsidian-zen-workspaces (public).
+- v0.3.0 committed locally (not pushed yet); v0.2.0 is what's on `main` and pushed to https://github.com/DSMalhotra2549/obsidian-zen-workspaces (public).
 - Installed in the vault: `G:\My Drive\Everything\.obsidian\plugins\zen-workspaces\`.
 - Workflow: edit `main.ts` / `styles.css` → `npm run build` → copy `main.js`, `styles.css`, `manifest.json` into the vault plugin folder → reload plugin → commit.
 - Safety nets: git history; full vault zip at `backups\Everything-2026-11-30.zip` (gitignored, kept off Google Drive);
@@ -14,6 +14,11 @@ duplicate-tab warning, per-workspace sidebars (panels + width), duplicate, archi
 switcher tab search (status-bar switcher, not Ctrl+O).
 
 ## Not tested yet
+- v0.3.0 (2026-11-30): scroll/cursor kept per tab; data.json only written when changed (1.5s debounce),
+  sync write on quit; switching swaps only the main area (sidebars untouched) and keeps the last N
+  workspaces loaded in the background ("Keep workspaces loaded", default 3, 0 = off). Falls back to
+  changeLayout if internals change. Check: editors look right after switching back (size/scroll),
+  undo history survives, moving a tab into a loaded workspace shows it, memory with many tabs.
 - "Switch to last-used workspace" hotkey (tap to bounce, hold modifier for the recent list). Needs a hotkey bound
   (Ctrl+Tab clashes with Obsidian's tab cycling).
 

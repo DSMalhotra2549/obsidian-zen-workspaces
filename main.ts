@@ -26,11 +26,9 @@ interface Workspace {
 }
 
 interface Settings {
-	stripLocation: "ribbon" | "sidebar";
 	hoverCard: boolean;
 	flashName: boolean;
 	animate: boolean;
-	tintTabs: boolean;
 	colorAsAccent: boolean;
 }
 
@@ -43,11 +41,9 @@ interface PluginData {
 }
 
 const DEFAULT_SETTINGS: Settings = {
-	stripLocation: "ribbon",
 	hoverCard: true,
 	flashName: true,
 	animate: true,
-	tintTabs: true,
 	colorAsAccent: true,
 };
 
@@ -82,6 +78,7 @@ export default class ZenWorkspaces extends Plugin {
 	private lastBackup = 0;
 	private dragWsId: string | null = null;
 	private draggedLeaf: WorkspaceLeaf | null = null;
+	private draggedFile: TFile | null = null;
 
 	private autoSave = debounce(
 		() => {
@@ -133,16 +130,23 @@ export default class ZenWorkspaces extends Plugin {
 			this.registerInterval(window.setInterval(() => { if (!this.stripEl?.isConnected) this.render(); }, 2000));
 		});
 
-		// Track which tab is being dragged so it can be dropped onto a workspace icon.
+		// Track which tab / explorer file is being dragged so it can be dropped onto a workspace icon.
 		this.registerDomEvent(document, "dragstart", (e) => {
 			this.draggedLeaf = null;
-			const header = (e.target as HTMLElement | null)?.closest?.(".workspace-tab-header");
-			if (!header) return;
-			this.app.workspace.iterateRootLeaves((l) => {
-				if ((l as any).tabHeaderEl === header) this.draggedLeaf = l;
-			});
+			this.draggedFile = null;
+			const target = e.target as HTMLElement | null;
+			const header = target?.closest?.(".workspace-tab-header");
+			if (header) {
+				this.app.workspace.iterateRootLeaves((l) => {
+					if ((l as any).tabHeaderEl === header) this.draggedLeaf = l;
+				});
+				return;
+			}
+			const path = target?.closest?.("[data-path]")?.getAttribute("data-path");
+			const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+			if (file instanceof TFile) this.draggedFile = file;
 		}, { capture: true });
-		this.registerDomEvent(document, "dragend", () => { this.draggedLeaf = null; }, { capture: true });
+		this.registerDomEvent(document, "dragend", () => { this.draggedLeaf = null; this.draggedFile = null; }, { capture: true });
 
 		this.registerCommands();
 	}
@@ -156,7 +160,6 @@ export default class ZenWorkspaces extends Plugin {
 		this.colorStyleEl?.remove();
 		this.flashEl?.remove();
 		this.hover.hide();
-		document.body.removeClass("zen-ws-tint", "zen-ws-has-color");
 	}
 
 	// ---------- core ----------
@@ -391,8 +394,6 @@ export default class ZenWorkspaces extends Plugin {
 
 	private applyColor(hex?: string) {
 		const hsl = hex ? hexToHsl(hex) : null;
-		document.body.toggleClass("zen-ws-tint", this.cfg.tintTabs);
-		document.body.toggleClass("zen-ws-has-color", !!hsl);
 		if (!hsl) {
 			this.colorStyleEl?.remove();
 			this.colorStyleEl = null;
@@ -512,8 +513,9 @@ export default class ZenWorkspaces extends Plugin {
 	}
 
 	private stripHost(): { host: HTMLElement; vertical: boolean } | null {
+		// Left ribbon; falls back to the bottom of the left sidebar only if the ribbon is hidden.
 		const ribbonOn = (this.app.vault as any).getConfig?.("showRibbon") !== false;
-		if (this.cfg.stripLocation === "ribbon" && ribbonOn) {
+		if (ribbonOn) {
 			const rib = (this.app.workspace.leftRibbon as any)?.containerEl as HTMLElement | undefined;
 			if (rib) return { host: rib, vertical: true };
 		}
@@ -600,7 +602,11 @@ export default class ZenWorkspaces extends Plugin {
 			if (!kind) return;
 			e.preventDefault();
 			e.stopPropagation();
-			if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+			// The drop is refused unless dropEffect is one the drag source allows (explorer drags don't allow "move").
+			if (e.dataTransfer) {
+				const allowed = e.dataTransfer.effectAllowed.toLowerCase();
+				e.dataTransfer.dropEffect = /move|all|uninitialized/.test(allowed) ? "move" : allowed.includes("copy") ? "copy" : "link";
+			}
 			clear();
 			if (kind === "reorder") {
 				if (this.dragWsId === ws.id) return;
@@ -619,17 +625,19 @@ export default class ZenWorkspaces extends Plugin {
 			if (kind === "reorder" && this.dragWsId) this.reorder(this.dragWsId, ws, this.dropAfter(e, btn, vertical));
 			else if (kind === "tab" && this.draggedLeaf) this.moveLeafTo(this.draggedLeaf, ws);
 			else if (kind === "file") {
-				const file = (this.app as any).dragManager?.draggable?.file;
+				const file = this.draggedFile ?? (this.app as any).dragManager?.draggable?.file;
 				if (file instanceof TFile) this.openFileIn(file, ws);
 			}
 			this.dragWsId = null;
 			this.draggedLeaf = null;
+			this.draggedFile = null;
 		});
 	}
 
 	private dragKind(): "reorder" | "tab" | "file" | null {
 		if (this.dragWsId) return "reorder";
 		if (this.draggedLeaf) return "tab";
+		if (this.draggedFile) return "file";
 		const d = (this.app as any).dragManager?.draggable;
 		if (d?.type === "file" && d.file instanceof TFile) return "file";
 		return null;
@@ -729,13 +737,12 @@ class HoverCard {
 		text.createDiv({ cls: "zen-ws-hover-meta", text: `${count} tab${count === 1 ? "" : "s"}${cur ? " · current" : ""}` });
 		if (titles.length) {
 			const ul = el.createEl("ul", { cls: "zen-ws-hover-tabs" });
-			for (const t of titles.slice(0, 6)) ul.createEl("li", { text: t });
-			if (titles.length > 6) ul.createEl("li", { cls: "zen-ws-hover-more", text: `+${titles.length - 6} more` });
+			for (const t of titles) ul.createEl("li", { text: t });
 		}
 		const r = anchor.getBoundingClientRect();
 		if (vertical) {
 			el.style.left = `${r.right + 10}px`;
-			el.style.top = `${Math.min(r.top, window.innerHeight - el.offsetHeight - 8)}px`;
+			el.style.top = `${Math.max(8, Math.min(r.top, window.innerHeight - el.offsetHeight - 8))}px`;
 		} else {
 			el.style.left = `${Math.max(8, r.left)}px`;
 			el.style.top = `${r.top - el.offsetHeight - 10}px`;
@@ -1125,14 +1132,6 @@ class ZenSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(c).setName("Switcher").setHeading();
-		new Setting(c)
-			.setName("Location")
-			.setDesc("Where the workspace icons live.")
-			.addDropdown((d) => d
-				.addOption("ribbon", "Left ribbon (vertical)")
-				.addOption("sidebar", "Bottom of left sidebar")
-				.setValue(s.stripLocation)
-				.onChange(async (v) => { s.stripLocation = v as Settings["stripLocation"]; await p.persist(); p.refresh(); }));
 		toggle("Hover card", "Show a workspace's tabs when you hover its icon.", "hoverCard");
 
 		new Setting(c).setName("Switching").setHeading();
@@ -1140,7 +1139,6 @@ class ZenSettingTab extends PluginSettingTab {
 		toggle("Switch animation", "A quick slide/fade of the tab area so switching reads as moving.", "animate");
 
 		new Setting(c).setName("Color & theme").setHeading();
-		toggle("Tint tab bar", "Color the tab bar with the current workspace's color.", "tintTabs");
 		toggle("Use workspace color as accent", "Also recolor Obsidian's accent (links, buttons, checkboxes).", "colorAsAccent");
 		const def = p.data.defaultAppearance;
 		new Setting(c)

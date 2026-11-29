@@ -24,11 +24,9 @@ __export(main_exports, {
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
 var DEFAULT_SETTINGS = {
-  stripLocation: "ribbon",
   hoverCard: true,
   flashName: true,
   animate: true,
-  tintTabs: true,
   colorAsAccent: true
 };
 var defaultData = () => ({ workspaces: [], activeId: null, settings: { ...DEFAULT_SETTINGS } });
@@ -105,6 +103,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     this.lastBackup = 0;
     this.dragWsId = null;
     this.draggedLeaf = null;
+    this.draggedFile = null;
     this.autoSave = (0, import_obsidian.debounce)(
       () => {
         if (this.switching) return;
@@ -154,16 +153,24 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       }, 2e3));
     });
     this.registerDomEvent(document, "dragstart", (e) => {
-      var _a2, _b;
+      var _a2, _b, _c;
       this.draggedLeaf = null;
-      const header = (_b = (_a2 = e.target) == null ? void 0 : _a2.closest) == null ? void 0 : _b.call(_a2, ".workspace-tab-header");
-      if (!header) return;
-      this.app.workspace.iterateRootLeaves((l) => {
-        if (l.tabHeaderEl === header) this.draggedLeaf = l;
-      });
+      this.draggedFile = null;
+      const target = e.target;
+      const header = (_a2 = target == null ? void 0 : target.closest) == null ? void 0 : _a2.call(target, ".workspace-tab-header");
+      if (header) {
+        this.app.workspace.iterateRootLeaves((l) => {
+          if (l.tabHeaderEl === header) this.draggedLeaf = l;
+        });
+        return;
+      }
+      const path = (_c = (_b = target == null ? void 0 : target.closest) == null ? void 0 : _b.call(target, "[data-path]")) == null ? void 0 : _c.getAttribute("data-path");
+      const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+      if (file instanceof import_obsidian.TFile) this.draggedFile = file;
     }, { capture: true });
     this.registerDomEvent(document, "dragend", () => {
       this.draggedLeaf = null;
+      this.draggedFile = null;
     }, { capture: true });
     this.registerCommands();
   }
@@ -177,7 +184,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     (_b = this.colorStyleEl) == null ? void 0 : _b.remove();
     (_c = this.flashEl) == null ? void 0 : _c.remove();
     this.hover.hide();
-    document.body.removeClass("zen-ws-tint", "zen-ws-has-color");
   }
   // ---------- core ----------
   current() {
@@ -405,8 +411,6 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   applyColor(hex) {
     var _a;
     const hsl = hex ? hexToHsl(hex) : null;
-    document.body.toggleClass("zen-ws-tint", this.cfg.tintTabs);
-    document.body.toggleClass("zen-ws-has-color", !!hsl);
     if (!hsl) {
       (_a = this.colorStyleEl) == null ? void 0 : _a.remove();
       this.colorStyleEl = null;
@@ -521,7 +525,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
   stripHost() {
     var _a, _b, _c, _d;
     const ribbonOn = ((_b = (_a = this.app.vault).getConfig) == null ? void 0 : _b.call(_a, "showRibbon")) !== false;
-    if (this.cfg.stripLocation === "ribbon" && ribbonOn) {
+    if (ribbonOn) {
       const rib = (_c = this.app.workspace.leftRibbon) == null ? void 0 : _c.containerEl;
       if (rib) return { host: rib, vertical: true };
     }
@@ -602,7 +606,10 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       if (!kind) return;
       e.preventDefault();
       e.stopPropagation();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      if (e.dataTransfer) {
+        const allowed = e.dataTransfer.effectAllowed.toLowerCase();
+        e.dataTransfer.dropEffect = /move|all|uninitialized/.test(allowed) ? "move" : allowed.includes("copy") ? "copy" : "link";
+      }
       clear();
       if (kind === "reorder") {
         if (this.dragWsId === ws.id) return;
@@ -613,7 +620,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
     });
     btn.addEventListener("dragleave", clear);
     btn.addEventListener("drop", (e) => {
-      var _a2, _b;
+      var _a2, _b, _c;
       const kind = this.dragKind();
       if (!kind) return;
       e.preventDefault();
@@ -622,17 +629,19 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       if (kind === "reorder" && this.dragWsId) this.reorder(this.dragWsId, ws, this.dropAfter(e, btn, vertical));
       else if (kind === "tab" && this.draggedLeaf) this.moveLeafTo(this.draggedLeaf, ws);
       else if (kind === "file") {
-        const file = (_b = (_a2 = this.app.dragManager) == null ? void 0 : _a2.draggable) == null ? void 0 : _b.file;
+        const file = (_c = this.draggedFile) != null ? _c : (_b = (_a2 = this.app.dragManager) == null ? void 0 : _a2.draggable) == null ? void 0 : _b.file;
         if (file instanceof import_obsidian.TFile) this.openFileIn(file, ws);
       }
       this.dragWsId = null;
       this.draggedLeaf = null;
+      this.draggedFile = null;
     });
   }
   dragKind() {
     var _a;
     if (this.dragWsId) return "reorder";
     if (this.draggedLeaf) return "tab";
+    if (this.draggedFile) return "file";
     const d = (_a = this.app.dragManager) == null ? void 0 : _a.draggable;
     if ((d == null ? void 0 : d.type) === "file" && d.file instanceof import_obsidian.TFile) return "file";
     return null;
@@ -742,13 +751,12 @@ var HoverCard = class {
     text.createDiv({ cls: "zen-ws-hover-meta", text: `${count} tab${count === 1 ? "" : "s"}${cur ? " \xB7 current" : ""}` });
     if (titles.length) {
       const ul = el.createEl("ul", { cls: "zen-ws-hover-tabs" });
-      for (const t of titles.slice(0, 6)) ul.createEl("li", { text: t });
-      if (titles.length > 6) ul.createEl("li", { cls: "zen-ws-hover-more", text: `+${titles.length - 6} more` });
+      for (const t of titles) ul.createEl("li", { text: t });
     }
     const r = anchor.getBoundingClientRect();
     if (vertical) {
       el.style.left = `${r.right + 10}px`;
-      el.style.top = `${Math.min(r.top, window.innerHeight - el.offsetHeight - 8)}px`;
+      el.style.top = `${Math.max(8, Math.min(r.top, window.innerHeight - el.offsetHeight - 8))}px`;
     } else {
       el.style.left = `${Math.max(8, r.left)}px`;
       el.style.top = `${r.top - el.offsetHeight - 10}px`;
@@ -1098,17 +1106,11 @@ var ZenSettingTab = class extends import_obsidian.PluginSettingTab {
       })
     );
     new import_obsidian.Setting(c).setName("Switcher").setHeading();
-    new import_obsidian.Setting(c).setName("Location").setDesc("Where the workspace icons live.").addDropdown((d) => d.addOption("ribbon", "Left ribbon (vertical)").addOption("sidebar", "Bottom of left sidebar").setValue(s.stripLocation).onChange(async (v) => {
-      s.stripLocation = v;
-      await p.persist();
-      p.refresh();
-    }));
     toggle("Hover card", "Show a workspace's tabs when you hover its icon.", "hoverCard");
     new import_obsidian.Setting(c).setName("Switching").setHeading();
     toggle("Show name on switch", "Briefly flash the workspace name in the middle of the screen.", "flashName");
     toggle("Switch animation", "A quick slide/fade of the tab area so switching reads as moving.", "animate");
     new import_obsidian.Setting(c).setName("Color & theme").setHeading();
-    toggle("Tint tab bar", "Color the tab bar with the current workspace's color.", "tintTabs");
     toggle("Use workspace color as accent", "Also recolor Obsidian's accent (links, buttons, checkboxes).", "colorAsAccent");
     const def = p.data.defaultAppearance;
     new import_obsidian.Setting(c).setName("Default theme").setDesc(`Workspaces without their own theme use: ${(def == null ? void 0 : def.theme) || "Obsidian default"} (${(def == null ? void 0 : def.mode) === "moonstone" ? "light" : "dark"}).`).addButton((b) => b.setButtonText("Use current theme").onClick(async () => {

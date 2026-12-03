@@ -20,7 +20,7 @@ switcher tab search (status-bar switcher, not Ctrl+O).
   changeLayout if internals change. Still worth watching: editors look right after switching back (size/scroll),
   undo history survives, moving a tab into a loaded workspace shows it, memory with many tabs.
 
-## Fix 2026-12-04 (untested)
+## Fix 2026-12-04 (user confirmed working)
 - Theme / light-dark changed via Obsidian's Settings → Appearance is now saved to the current workspace
   (`css-change` → `adoptAppearance`). Before, only the Edit dialog saved it, so it reverted on switching back.
 

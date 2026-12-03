@@ -182,6 +182,7 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       }));
       this.registerEvent(this.app.workspace.on("active-leaf-change", (leaf) => this.applyPendingEState(leaf)));
       this.registerEvent(this.app.workspace.on("file-open", (file) => this.checkDuplicate(file)));
+      this.registerEvent(this.app.workspace.on("css-change", () => this.adoptAppearance()));
       this.registerEvent(this.app.workspace.on("quit", () => {
         if (this.switching) return;
         this.autoSave.cancel();
@@ -896,6 +897,34 @@ var ZenWorkspaces = class extends import_obsidian.Plugin {
       console.error("Zen Workspaces: couldn't apply theme", e);
     }
     this.applyAccent((_i = ws.appearance) == null ? void 0 : _i.accent);
+  }
+  /**
+   * If the live theme/mode no longer matches what the current workspace would apply
+   * (user changed it in Obsidian's Appearance settings), store it on the workspace.
+   * Our own switches leave live == expected, so they're ignored.
+   */
+  adoptAppearance() {
+    var _a, _b, _c, _d;
+    if (this.switching) return;
+    const ws = this.current();
+    if (!ws) return;
+    const def = (_a = this.data.defaultAppearance) != null ? _a : this.readAppearance();
+    const cur = this.readAppearance();
+    const ap = { ...(_b = ws.appearance) != null ? _b : {} };
+    let changed = false;
+    if (cur.theme !== ((_c = ap.theme) != null ? _c : def.theme)) {
+      if (cur.theme === def.theme) delete ap.theme;
+      else ap.theme = cur.theme;
+      changed = true;
+    }
+    if (cur.mode !== ((_d = ap.mode) != null ? _d : def.mode)) {
+      if (cur.mode === def.mode) delete ap.mode;
+      else ap.mode = cur.mode;
+      changed = true;
+    }
+    if (!changed) return;
+    ws.appearance = ap;
+    void this.persist();
   }
   /** Override Obsidian's accent with the workspace color (if enabled). */
   applyAccent(hex) {

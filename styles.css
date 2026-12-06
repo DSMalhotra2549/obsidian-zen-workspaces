@@ -1,6 +1,12 @@
 /* ========== Zen Workspaces ==========
-   --ws-color is set inline (by tint()) on any element that belongs to a workspace;
+   --ws-color is set (by tint()) on any element that belongs to a workspace;
    children such as .zen-ws-chip inherit it. */
+
+body.zen-ws-has-accent {
+  --accent-h: var(--zen-ws-accent-h) !important;
+  --accent-s: var(--zen-ws-accent-s) !important;
+  --accent-l: var(--zen-ws-accent-l) !important;
+}
 
 /* ---------- shared bits ---------- */
 .zen-ws-chip {
@@ -179,7 +185,8 @@
   backdrop-filter: blur(10px);
 }
 .zen-ws-recent .zen-ws-heading { padding: 2px 8px 8px; }
-.zen-ws-recent-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; }
+.zen-ws-recent-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.zen-ws-recent-row:hover { background-color: var(--background-modifier-hover); }
 .zen-ws-recent-row.is-selected { background-color: var(--background-modifier-active-hover); }
 .zen-ws-recent-name { flex: 1 1 auto; color: var(--text-normal); font-weight: 500; }
 
